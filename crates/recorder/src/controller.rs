@@ -187,7 +187,7 @@ struct Controller {
     watch_windows: bool,
     /// The gallery is waiting for a new shortcut to be pressed.
     listening: bool,
-    sent: Option<Snapshot>,
+    sent: Option<Arc<Snapshot>>,
     config_path: PathBuf,
     state: Snapshot,
     border: CaptureBorder,
@@ -730,10 +730,13 @@ impl Controller {
             }
         }
         if let Some(editor) = self.gallery.as_ref()
-            && self.sent.as_ref() != Some(&self.state)
+            && self.sent.as_deref() != Some(&self.state)
         {
-            editor.send(&self.state);
-            self.sent = Some(self.state.clone());
+            // The pipe worker and the next comparison can share one copy of
+            // the settings, game list and any open window or audio pickers.
+            let state = Arc::new(self.state.clone());
+            editor.send(state.clone());
+            self.sent = Some(state);
         }
     }
 

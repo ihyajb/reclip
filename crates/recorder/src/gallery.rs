@@ -16,8 +16,24 @@ use std::{
 
 #[derive(Default)]
 struct Pending {
-    state: Option<Snapshot>,
+    state: Option<Arc<Snapshot>>,
     levels: Option<AudioLevels>,
+}
+
+impl Pending {
+    fn encode(self, line: &mut Vec<u8>) -> serde_json::Result<()> {
+        line.clear();
+        if let Some(state) = self.state {
+            serde_json::to_writer(&mut *line, state.as_ref())?;
+            line.push(b'\n');
+        }
+        if let Some(levels) = self.levels {
+            line.push(b'@');
+            serde_json::to_writer(&mut *line, &levels)?;
+            line.push(b'\n');
+        }
+        Ok(())
+    }
 }
 
 pub struct Gallery {
@@ -73,31 +89,22 @@ impl Gallery {
         thread::Builder::new()
             .name("gallery-state".into())
             .spawn(move || {
+                let mut line = Vec::new();
                 while receiver.recv().is_ok() {
                     let update = std::mem::take(&mut *shared.lock());
-                    let mut line = Vec::new();
-                    if let Some(state) = update.state {
-                        if serde_json::to_writer(&mut line, &state).is_err() {
-                            continue;
-                        }
-                        line.push(b'\n');
-                    }
-                    if let Some(levels) = update.levels {
-                        line.push(b'@');
-                        if serde_json::to_writer(&mut line, &levels).is_err() {
-                            continue;
-                        }
-                        line.push(b'\n');
-                    }
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if output
-                        .write_all(&line)
-                        .and_then(|_| output.flush())
-                        .is_err()
+                    if update.encode(&mut line).is_ok()
+                        && !line.is_empty()
+                        && output
+                            .write_all(&line)
+                            .and_then(|_| output.flush())
+                            .is_err()
                     {
                         break;
+                    }
+                    // Reuse the buffer for snapshots and 10 Hz meters. Don't
+                    // retain a large list of window titles after the picker.
+                    if line.capacity() > 16 * 1024 {
+                        line = Vec::new();
                     }
                 }
             })?;
@@ -108,8 +115,8 @@ impl Gallery {
         })
     }
 
-    pub fn send(&self, state: &Snapshot) {
-        self.latest.lock().state = Some(state.clone());
+    pub fn send(&self, state: Arc<Snapshot>) {
+        self.latest.lock().state = Some(state);
         let _ = self.wake.try_send(());
     }
     pub fn meters(&self, levels: AudioLevels) {
@@ -145,5 +152,37 @@ impl Gallery {
                 ));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusing_the_pipe_buffer_preserves_message_boundaries() {
+        let state = Arc::new(Snapshot::default());
+        let levels = AudioLevels::default();
+        let mut buffer = Vec::new();
+        let mut expected = serde_json::to_vec(state.as_ref()).unwrap();
+        expected.push(b'\n');
+        let line = format!("@{}\n", serde_json::to_string(&levels).unwrap());
+        expected.extend_from_slice(line.as_bytes());
+        Pending {
+            state: Some(state),
+            levels: Some(levels),
+        }
+        .encode(&mut buffer)
+        .unwrap();
+        assert_eq!(buffer, expected);
+        Pending {
+            state: None,
+            levels: Some(levels),
+        }
+        .encode(&mut buffer)
+        .unwrap();
+        assert_eq!(buffer, line.as_bytes());
+        Pending::default().encode(&mut buffer).unwrap();
+        assert!(buffer.is_empty());
     }
 }
