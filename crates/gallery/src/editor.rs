@@ -929,40 +929,39 @@ impl Gallery {
         // The pictures keep their own times. They stay in place while the
         // timeline is zoomed or moved, until new ones arrive.
         let pictured = self.previews.strip_view().unwrap_or(view);
-        let edge = |i: u64| view.offset(pictured.from + pictured.span() * i / CELLS);
+        let layers = self
+            .previews
+            .previous_strip()
+            .into_iter()
+            .chain([(pictured, images)]);
         let strip = div()
             .relative()
             .w_full()
             .h(px(film))
             .rounded(px(3.))
             .overflow_hidden()
-            .bg(rgb(WELL))
-            .children((0..CELLS).filter_map(|i| {
-                let (left, right) = (edge(i), edge(i + 1));
-                if right <= 0. || left >= 1. {
-                    return None;
-                }
-                let image = images.get(i as usize).and_then(Option::as_ref);
-                Some(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .h_full()
-                        .left(relative(left))
-                        .w(relative(right - left))
-                        .when(i + 1 != CELLS, |cell| cell.pr(px(1.)))
-                        .child(
-                            div()
-                                .size_full()
-                                .bg(rgb(HOVER))
-                                .overflow_hidden()
-                                .when_some(image, |cell, image| {
-                                    cell.child(
-                                        img(image.clone()).size_full().object_fit(ObjectFit::Cover),
-                                    )
-                                }),
-                        ),
-                )
+            .bg(rgb(HOVER))
+            .children(layers.flat_map(|(pictured, images)| {
+                let edge = move |i: u64| view.offset(pictured.from + pictured.span() * i / CELLS);
+                (0..CELLS).filter_map(move |i| {
+                    let (left, right) = (edge(i), edge(i + 1));
+                    if right <= 0. || left >= 1. {
+                        return None;
+                    }
+                    let image = images.get(i as usize)?.as_ref()?;
+                    Some(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .left(relative(left))
+                            .w(relative(right - left))
+                            .when(i + 1 != CELLS, |cell| cell.pr(px(1.)))
+                            .child(div().size_full().bg(rgb(HOVER)).overflow_hidden().child(
+                                img(image.clone()).size_full().object_fit(ObjectFit::Cover),
+                            )),
+                    )
+                })
             }));
         let handle = |x| {
             row()

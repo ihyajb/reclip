@@ -137,6 +137,7 @@ impl RenameTarget {
             ),
             _ => error,
         })?;
+        super::previews::discard(&self.clip);
         Ok(Clip {
             name: path.file_stem().unwrap().to_string_lossy().into_owned(),
             path,

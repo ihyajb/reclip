@@ -158,7 +158,7 @@ impl Gallery {
         self.refresh_queued |= self.scanning;
     }
 
-    fn end_library_edit(&mut self, ok: bool, cx: &mut Context<Self>) {
+    pub(super) fn end_library_edit(&mut self, ok: bool, cx: &mut Context<Self>) {
         self.saving_library = false;
         if !ok && self.connected {
             self.close_when_idle = false;

@@ -8,6 +8,7 @@ use std::{
 
 pub mod catalog;
 mod delete;
+pub mod previews;
 mod rename;
 pub use delete::DeleteTarget;
 pub use rename::{RenameTarget, rename_path};
@@ -24,7 +25,7 @@ pub struct Clip {
     pub identity: Option<ClipIdentity>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ClipIdentity {
     #[cfg(windows)]
     created: u64,
@@ -50,6 +51,11 @@ fn identity(meta: &fs::Metadata) -> ClipIdentity {
 }
 
 impl Clip {
+    /// A background preview may finish after the file has been replaced.
+    pub fn unchanged(&self) -> bool {
+        fs::symlink_metadata(&self.path).is_ok_and(|m| self.check(&m).is_ok())
+    }
+
     fn from_entry(path: PathBuf, meta: &fs::Metadata) -> Self {
         Self {
             name: path

@@ -23,6 +23,7 @@ const BIN: &str = if cfg!(windows) {
 pub(super) struct Storage {
     pub input: Entity<TextInput>,
     review: Option<Review>,
+    updating_cache: bool,
 }
 
 impl Storage {
@@ -67,6 +68,7 @@ impl Gallery {
         Storage {
             input,
             review: None,
+            updating_cache: false,
         }
     }
 
@@ -297,6 +299,111 @@ impl Gallery {
             .child(usage_block)
             .child(rule())
             .child(limit_block)
+            .child(rule())
+            .child(self.cache_controls(cx))
+    }
+
+    fn cache_controls(&self, cx: &mut Context<Self>) -> Div {
+        let limit = self.previews.disk.limit();
+        let busy = self.saving_library || self.deleting();
+        let choices = row()
+            .w_full()
+            .p(px(3.))
+            .gap(px(2.))
+            .rounded(px(6.))
+            .bg(rgb(WELL))
+            .children(crate::preview_cache::LIMITS.map(|mb| {
+                let label = if mb == 0 {
+                    "Off".to_owned()
+                } else {
+                    format!("{mb} MB")
+                };
+                segment(("preview-cache", mb), label.clone(), limit == mb)
+                    .child(label)
+                    .when(busy, |b| b.opacity(0.6).cursor_default())
+                    .when(!busy && limit != mb, |b| {
+                        b.on_click(cx.listener(move |app, _, _, cx| {
+                            app.change_cache(Some(mb), cx);
+                        }))
+                    })
+            }));
+        column()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .child(
+                row()
+                    .gap(px(9.))
+                    .child(title("Preview cache"))
+                    .when_some(self.previews.disk.bytes(), |header, bytes| {
+                        header.child(
+                            figures(format!("{} used", file_size(bytes)))
+                                .text_color(rgb(MUTED))
+                                .text_size(px(12.)),
+                        )
+                    })
+                    .child(spacer())
+                    .child(
+                        control("clear-previews", "Clear preview cache")
+                            .h(px(27.))
+                            .px(px(9.))
+                            .hover(|b| b.bg(rgb(HOVER)))
+                            .child(if self.storage.updating_cache {
+                                "Working…"
+                            } else {
+                                "Clear cache"
+                            })
+                            .when(!busy, |b| {
+                                b.on_click(cx.listener(|app, _, _, cx| {
+                                    app.change_cache(None, cx);
+                                }))
+                            }),
+                    ),
+            )
+            .child(muted(
+                "Keep thumbnails, timeline frames and waveforms on this PC.",
+            ))
+            .child(choices)
+            .child(
+                muted(
+                    "Clear or turn off to remove previews for all folders. Your clips stay intact.",
+                )
+                .text_size(px(12.)),
+            )
+    }
+
+    fn change_cache(&mut self, limit: Option<u32>, cx: &mut Context<Self>) {
+        if self.saving_library || self.deleting() {
+            return;
+        }
+        self.begin_library_edit();
+        if limit.is_none_or(|mb| mb == 0) {
+            self.previews.cancel_cache_writes();
+        }
+        self.storage.updating_cache = true;
+        let cache = self.previews.disk.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { cache.configure(limit) });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |app, cx| {
+                app.storage.updating_cache = false;
+                let ok = result.is_ok();
+                match result {
+                    Err(e) => app.show(
+                        format!("Couldn’t update the preview cache. {e}"),
+                        None,
+                        true,
+                        cx,
+                    ),
+                    Ok(()) if limit.is_none() => app.show("Preview cache cleared", None, false, cx),
+                    _ => {}
+                }
+                app.end_library_edit(ok, cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn candidates(&self, review: &Review, cx: &mut Context<Self>) -> Div {
