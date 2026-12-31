@@ -13,7 +13,7 @@ use std::{
 };
 
 use image::{ExtendedColorType, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder};
-use reclip_core::library::{Clip, previews};
+use reclip_core::library::{Clip, RenameTarget, previews};
 use reclip_media::{Frame, TrackMix, waveform_bins};
 
 pub const CARD_WIDTH: u32 = 416;
@@ -62,6 +62,7 @@ struct State {
     index: Mutex<Option<Index>>,
 }
 
+#[derive(Clone)]
 struct Folder {
     path: PathBuf,
     id: u64,
@@ -293,6 +294,47 @@ impl Cache {
             keep,
             generation,
         }
+    }
+
+    /// Only a checked in-app move can transfer previews. Hold the compressed
+    /// bytes while the library renames the video and discards its old keys.
+    /// A failed move leaves the cache intact. A cache miss never fails a move.
+    pub fn rename(&self, target: RenameTarget, stem: &str) -> io::Result<Clip> {
+        let old = target.original().clone();
+        let source = self.entry(&old);
+        let saved = PARTS.map(|part| source.load(part));
+        let new = target.rename(stem)?;
+        if old.path == new.path || !source.enabled() {
+            return Ok(new);
+        }
+        // Retire any pending sweep that still knows the previous name.
+        if let Some(folder) = self.0.folder.lock().unwrap().as_mut()
+            && folder.id == source.folder
+        {
+            *folder = Arc::new((**folder).clone());
+        }
+        if let Some(index) = self.0.index.lock().unwrap().as_mut()
+            && let Some(root) = self
+                .0
+                .root
+                .as_deref()
+                .filter(|p| previews::plain_directory(p))
+        {
+            for part in PARTS {
+                let _ = index.forget(root, &source.name(part));
+            }
+        }
+        // Keep the original generation so a concurrent Clear always wins.
+        let destination = Entry {
+            clip: &new,
+            ..source
+        };
+        for (part, data) in PARTS.into_iter().zip(saved) {
+            if let Some((duration, data)) = data {
+                let _ = destination.save(part, duration, data);
+            }
+        }
+        Ok(new)
     }
 
     pub fn entry<'a>(&'a self, clip: &'a Clip) -> Entry<'a> {

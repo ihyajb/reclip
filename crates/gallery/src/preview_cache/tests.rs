@@ -70,6 +70,49 @@ fn persistent_previews_preserve_all_slots_and_track_levels() {
 }
 
 #[test]
+fn checked_renames_transfer_complete_entries_and_charge_each_only_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let clips = temp.path().join("clips");
+    let file = clip(&clips);
+    let dir = temp.path().join("cache");
+    let cache = Cache::at(dir.clone());
+    let pending = cache.maintenance(&clips, std::slice::from_ref(&file));
+    let entry = cache.entry(&file);
+    assert!(entry.save_card(&image(55), LENGTH));
+    let mut sheet = Sheet::start(0, &image(11)).unwrap();
+    for i in 1..CELLS {
+        sheet.put(i, &image(i as u8));
+    }
+    entry.save_strip(sheet, LENGTH);
+    let mix = TrackMix {
+        game: 100,
+        mic: 75,
+        apps: None,
+    };
+    let peaks = vec![42; waveform_bins(LENGTH)];
+    entry.save_peaks(LENGTH, mix, &peaks);
+    let usage = cache.bytes().unwrap();
+    let original = PARTS.map(|part| entry.load(part).unwrap().1);
+    let prepare = || RenameTarget::prepare(file.clone(), clips.clone()).unwrap();
+    fs::write(clips.join("other.mp4"), b"other").unwrap();
+    assert!(cache.rename(prepare(), "other").is_err());
+    assert_eq!(entry.saved_duration(), Some(LENGTH));
+    assert_eq!(cache.bytes(), Some(usage));
+    let moved = cache.rename(prepare(), "new").unwrap();
+    pending.run();
+    assert_eq!(cache.bytes(), Some(usage));
+    assert_eq!(Index::scan(&dir).unwrap().bytes, usage);
+    let destination = cache.entry(&moved);
+    for (part, data) in PARTS.into_iter().zip(original) {
+        assert!(!dir.join(entry.name(part)).exists());
+        assert_eq!(destination.load(part).unwrap().1[HEADER..], data[HEADER..]);
+    }
+    assert_eq!(destination.peaks(LENGTH, mix), Some(peaks));
+    assert_eq!(destination.strip(LENGTH).unwrap().len(), CELLS);
+    assert!(destination.card().is_some());
+}
+
+#[test]
 fn clear_and_disable_survive_restarts_and_ignore_late_writes() {
     let temp = tempfile::tempdir().unwrap();
     let clip = clip(temp.path());
