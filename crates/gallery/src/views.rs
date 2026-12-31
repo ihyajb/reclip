@@ -510,6 +510,13 @@ impl Gallery {
             cx.stop_propagation();
             return;
         }
+        if mods.control && key == "f" && self.panel.is_some_and(Panel::has_filter) {
+            self.list_filter
+                .update(cx, |input, cx| input.focus(true, window, cx));
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         // Printable keys, caret movement, text deletion and the field's
         // Enter / Escape actions must reach its input handler first.
         if key != "tab"
@@ -519,6 +526,7 @@ impl Gallery {
                 &self.storage.input,
                 &self.game_input,
                 &self.name_input,
+                &self.list_filter,
             ]
             .iter()
             .any(|field| field.read(cx).focused(window))

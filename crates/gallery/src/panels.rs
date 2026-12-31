@@ -9,6 +9,7 @@ use reclip_core::{
 
 use crate::{
     Gallery, Panel,
+    search_box::matching,
     sliders::{Scrollbar, Track},
     text_input::{InputEvent, TextInput},
     theme::*,
@@ -720,6 +721,14 @@ impl Gallery {
     pub(super) fn games(&self, cx: &mut Context<Self>) -> Div {
         let settings = &self.snapshot.settings;
         let auto = settings.auto;
+        let query = self.list_filter.read(cx).text();
+        let rows = matching(&settings.games, query, |entry| {
+            format!("{} {entry}", self.listed_name(entry))
+        });
+        let mut count = settings.games.len().to_string();
+        if rows.len() < settings.games.len() {
+            count = format!("{} of {count}", rows.len());
+        }
         column()
             .gap(px(16.))
             .flex_1()
@@ -768,7 +777,7 @@ impl Gallery {
                     .gap(px(9.))
                     .flex_shrink_0()
                     .child(title("Games"))
-                    .child(muted(settings.games.len().to_string()))
+                    .child(muted(count))
                     .child(spacer())
                     .when(self.missing_games, |r| r.child(
                         action("add-defaults", "Add missing games", false)
@@ -811,17 +820,24 @@ impl Gallery {
                 muted("Matches the filename in any folder. Use * for a part that changes, such as Game_*.exe.")
                     .flex_shrink_0(),
             )
-            .when(settings.games.is_empty(), |c| {
-                c.child(muted("No games added yet.").py(px(22.)).text_center())
+            .child(self.list_filter_box(cx).flex_shrink_0())
+            .when(rows.is_empty(), |c| {
+                let empty = if settings.games.is_empty() {
+                    "No games added yet."
+                } else {
+                    "No games match."
+                };
+                c.child(muted(empty).py(px(22.)).text_center())
             })
             .child(
                 uniform_list(
                     "known-games",
-                    settings.games.len(),
-                    cx.processor(|app, range: std::ops::Range<usize>, _, cx| {
-                        app.snapshot.settings.games[range]
+                    rows.len(),
+                    cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                        let games = &app.snapshot.settings.games;
+                        rows[range]
                             .iter()
-                            .map(|game| app.game_row(game, cx))
+                            .filter_map(|&row| Some(app.game_row(games.get(row)?, cx)))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -832,6 +848,11 @@ impl Gallery {
             )
     }
 
+    fn listed_name<'a>(&'a self, entry: &'a str) -> &'a str {
+        let given = self.snapshot.settings.game_names.get(entry);
+        given.map_or_else(|| reclip_core::game_label(entry), String::as_str)
+    }
+
     fn game_row(&self, exe: &str, cx: &mut Context<Self>) -> Div {
         let naming = Named::Entry(exe.to_owned());
         if self.naming.as_ref().is_some_and(|n| n.row == naming) {
@@ -839,9 +860,7 @@ impl Gallery {
         }
         let game = exe.to_owned();
         let shown = game.replace('|', "  ·  ");
-        let given = self.snapshot.settings.game_names.get(exe);
-        let name = given.map_or_else(|| reclip_core::game_label(exe), String::as_str);
-        let (name, entry) = (name.to_owned(), game.clone());
+        let (name, entry) = (self.listed_name(exe).to_owned(), game.clone());
         row()
             .w_full()
             .h(px(42.))
@@ -886,6 +905,8 @@ impl Gallery {
 
     pub(super) fn windows(&self, cx: &mut Context<Self>) -> Div {
         let windows = &self.snapshot.windows;
+        let query = self.list_filter.read(cx).text();
+        let rows = matching(windows, query, |w| format!("{} {}", w.title, w.exe));
         column()
             .gap(px(13.))
             .flex_1()
@@ -913,21 +934,24 @@ impl Gallery {
                             .on_click(cx.listener(|app, _, _, cx| app.send(Command::Refresh, cx))),
                     ),
             )
-            .when(windows.is_empty(), |c| {
-                c.child(
-                    muted("Open a game and refresh to see its window.")
-                        .py(px(32.))
-                        .text_center(),
-                )
+            .child(self.list_filter_box(cx).flex_shrink_0())
+            .when(rows.is_empty(), |c| {
+                let empty = if windows.is_empty() {
+                    "Open a game and refresh to see its window."
+                } else {
+                    "No windows match."
+                };
+                c.child(muted(empty).py(px(32.)).text_center())
             })
             .child(
                 uniform_list(
                     "windows-list",
-                    windows.len(),
-                    cx.processor(|app, range: std::ops::Range<usize>, _, cx| {
-                        app.snapshot.windows[range]
+                    rows.len(),
+                    cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                        let windows = &app.snapshot.windows;
+                        rows[range]
                             .iter()
-                            .map(|window| app.window_row(window, cx))
+                            .filter_map(|&row| Some(app.window_row(windows.get(row)?, cx)))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -1131,6 +1155,8 @@ impl Gallery {
         if self.panel == Some(Panel::Games)
             && let Some(at) = self.typed_game(cx).and_then(|name| self.listed(&name))
         {
+            // The new game might not match the filter.
+            self.clear_list_filter(cx);
             self.games_scroll.scroll_to_item(at, ScrollStrategy::Center);
             self.game_input
                 .update(cx, |input, cx| input.set_text(String::new(), cx));

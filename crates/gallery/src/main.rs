@@ -19,6 +19,7 @@ mod organize;
 mod panels;
 mod picks;
 mod presets;
+mod search_box;
 mod settings;
 mod sliders;
 mod storage;
@@ -124,6 +125,7 @@ struct Gallery {
     name_input: gpui::Entity<TextInput>,
     missing_games: bool,
     windows_scroll: UniformListScrollHandle,
+    list_filter: gpui::Entity<TextInput>,
     sidebar_visible: bool,
     library_error: Option<String>,
     previews: Previews,
@@ -298,6 +300,7 @@ impl Gallery {
             name_input: Self::name_field(window, cx),
             missing_games: false,
             windows_scroll: UniformListScrollHandle::new(),
+            list_filter: Self::list_filter_field(window, cx),
             sidebar_visible: false,
             library_error: None,
             previews,
@@ -493,6 +496,9 @@ impl Gallery {
         let picker = panel == Some(Panel::Windows);
         if picker != (self.panel == Some(Panel::Windows)) && window.is_visible() {
             self.send(Command::WatchWindows(picker), cx);
+        }
+        if panel != self.panel {
+            self.clear_list_filter(cx);
         }
         self.panel = panel;
         self.storage.clear_review();

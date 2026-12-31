@@ -22,7 +22,7 @@ Click the gear or press **Ctrl+,** for settings. The page has its own menu on th
 
 ### What gets recorded
 
-- **Known games** manages automatic detection. Reclip includes [346 entries for 310 game labels](games.md). **Add missing games** restores all absent defaults. For another game, type its filename or choose **Browse**, then use the pencil to [name its clips](games.md#name-a-game). Use `*` for a part that changes between updates, such as `Game_*.exe`. For a program that several apps share, [add the window title](games.md#programs-that-games-share), such as `javaw.exe|My Pack*`. Avoid shared launchers and browsers.
+- **Known games** manages automatic detection. Reclip includes [346 entries for 310 game labels](games.md). **Add missing games** restores all absent defaults. Type in the filter or press **Ctrl+F** to find a game by name or program, for example to remove it. **Open windows** has the same filter. For another game, type its filename or choose **Browse**, then use the pencil to [name its clips](games.md#name-a-game). Use `*` for a part that changes between updates, such as `Game_*.exe`. For a program that several apps share, [add the window title](games.md#programs-that-games-share), such as `javaw.exe|My Pack*`. Avoid shared launchers and browsers.
 - **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. On another virtual desktop it waits, like a minimized game, and records again when you come back. Store apps are forgotten there, so pick them again. **Resume** checks that the window still belongs to the same process.
 - **Audio source** starts on **Game** and includes apps the game launches. It becomes **Game + apps** once you [add Discord or another app](#add-discord-music-or-another-app). **All apps** includes calls and notifications on the default output. A game or app audio failure never switches to system sound. **Off** disables all audio, including the microphone.
 - **Settings → Recorder → Hide capture border** asks Windows for permission to hide the yellow outline around the recorded window. The outline stays on by default. Changing this option keeps the replay. Use **Windows settings** beside the checkbox to inspect screenshot border permissions. [Another recorder](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) or [workplace policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#letappsaccessgraphicscapturewithoutborder) may require the outline.
@@ -191,7 +191,7 @@ The change applies right away and keeps the replay. Text on the buttons switches
 | F8 by default | Save the replay, or add a bookmark during a full recording. Add more keys, buttons and lengths in Settings |
 | Alt+F8 by default | Start or stop a full recording |
 | F1 | View and change keybinds |
-| Ctrl+F | Search by game or filename in Clips |
+| Ctrl+F | Search by game or filename in Clips, or filter Known games and Open windows |
 | Ctrl+D | Toggle favorite on the selected or open clips |
 | Ctrl+click / Shift+click | Select several clips, or everything in between |
 | Ctrl+A | Select every clip shown |

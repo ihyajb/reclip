@@ -3,6 +3,7 @@
 use crate::{
     ClipList, Gallery, Library, Panel,
     collection::Date,
+    search_box::search_box,
     sliders::Scrollbar,
     text_input::{InputEvent, TextInput},
     theme::*,
@@ -92,49 +93,8 @@ impl Gallery {
             .ml(px(if wide { 16. } else { 4. }))
             .gap(px(7.))
             .child(
-                row()
-                    .id("search-box")
-                    .h(px(34.))
-                    .w(px((width * 0.268).clamp(202., 392.)))
-                    .min_w(px(146.))
-                    .gap(px(8.))
-                    .pl(px(10.))
-                    .pr(px(4.))
-                    .rounded(px(6.))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .hover(|s| s.border_color(rgb(0x606060)))
-                    .cursor_text()
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|app, _, w, cx| {
-                            app.search.update(cx, |input, cx| input.focus(false, w, cx));
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(icon(Icon::Search, 16.).text_color(rgb(MUTED)))
-                    .child(self.search.clone())
-                    .when(self.filter.query.is_empty() && wide, |r| {
-                        r.child(
-                            figures("Ctrl+F")
-                                .text_color(rgb(GUIDES))
-                                .mr(px(6.))
-                                .text_size(px(11.)),
-                        )
-                    })
-                    .when(!self.filter.query.is_empty(), |r| {
-                        r.child(
-                            small("clear-query", "Clear search", Icon::Close)
-                                .size(px(26.))
-                                .on_click(cx.listener(|app, _, w, cx| {
-                                    app.search.update(cx, |i, cx| {
-                                        i.set_text(String::new(), cx);
-                                        i.focus(false, w, cx)
-                                    })
-                                })),
-                        )
-                    }),
+                search_box("search-box", &self.search, wide.then_some("Ctrl+F"), cx)
+                    .w(px((width * 0.268).clamp(202., 392.))),
             )
             .child(
                 control("filters", "Filter by game or date")
