@@ -30,6 +30,7 @@ impl Updater {
     }
     pub fn fail(&mut self, _: String) {}
     pub fn start(&mut self, _: Release, _: bool, _: Sender<Input>) {}
+    pub fn cancel_automatic(&mut self, _: bool) {}
     pub fn cancel(&mut self) {}
     pub fn handle(&mut self, _: u64, event: Event, _: bool) -> Option<Prepared> {
         match event {}

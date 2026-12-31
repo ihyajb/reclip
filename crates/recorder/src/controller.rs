@@ -1405,7 +1405,7 @@ impl Controller {
             }
             Command::SetUpdateReminders(enabled) => {
                 settings.update_reminders = enabled;
-                if !enabled && self.hold.is_none() {
+                if !enabled && !self.auto_update() {
                     self.releases.disable();
                     self.show_updates();
                 }
@@ -1416,6 +1416,14 @@ impl Controller {
                     "This copy of Reclip wasn't installed, so it can't update itself."
                 );
                 settings.auto_update = enabled;
+                if !enabled {
+                    if !settings.update_reminders {
+                        self.releases.disable();
+                    }
+                    self.updater.cancel_automatic(self.hold.is_some());
+                    self.release_hold();
+                    self.show_updates();
+                }
             }
             Command::InstallUpdate(release) => {
                 ensure!(

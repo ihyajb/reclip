@@ -252,11 +252,11 @@ impl Gallery {
     pub fn updates_panel(&self, compact: bool, cx: &mut Context<Self>) -> Button {
         let updates = &self.snapshot.updates;
         let enabled = self.snapshot.settings.update_reminders;
-        let auto = self.snapshot.settings.auto_update;
         let installed = updates.install != Install::Portable;
+        let auto = installed && self.snapshot.settings.auto_update;
         let busy = updates.holding || updates.installing();
         let checking = updates.status == CheckStatus::Checking;
-        let (status, color) = check_label(updates, enabled);
+        let (status, color) = check_label(updates, enabled || auto);
         let action_label = if checking { "Checking…" } else { "Check now" };
         let checked = updates
             .last_checked
@@ -337,11 +337,7 @@ impl Gallery {
                             })),
                     )
                     .child(
-                        muted(if enabled {
-                            "Check GitHub once a day while idle. Show new releases in the gallery and tray."
-                        } else {
-                            "Automatic checks and reminders are off. You can still use Check now."
-                        })
+                        muted(reminders_note(enabled, auto))
                         .pl(px(22.))
                         .line_height(px(19.)),
                     ),
@@ -352,7 +348,7 @@ impl Gallery {
                     .flex_shrink_0()
                     .gap(px(5.))
                     .child(
-                        checkbox("auto-update", "Update when Reclip opens", auto && installed)
+                        checkbox("auto-update", "Update when Reclip opens", auto)
                             .h(px(24.))
                             .when(installed, |b| {
                                 b.hover(|s| s.text_color(rgb(MUTED)))
@@ -399,6 +395,16 @@ impl Gallery {
     }
 }
 
+fn reminders_note(enabled: bool, auto: bool) -> &'static str {
+    if enabled {
+        "Check GitHub once a day while idle. Show new releases in the gallery and tray."
+    } else if auto {
+        "Reminders are off. Reclip still checks GitHub daily while idle and downloads updates for the next start."
+    } else {
+        "Automatic checks and reminders are off. You can still use Check now."
+    }
+}
+
 fn check_label(updates: &UpdateInfo, enabled: bool) -> (String, u32) {
     if let Some(text) = progress(updates) {
         let failed = matches!(updates.install, Install::Failed(_));
@@ -428,6 +434,22 @@ fn check_label(updates: &UpdateInfo, enabled: bool) -> (String, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reminders_and_startup_updates_can_independently_trigger_checks() {
+        let updates = UpdateInfo::default();
+        for (reminders, auto) in [(true, true), (false, true), (true, false), (false, false)] {
+            let automatic = reminders || auto;
+            assert_eq!(
+                reminders_note(reminders, auto).contains("GitHub"),
+                automatic
+            );
+            assert_eq!(
+                check_label(&updates, automatic).0 == "Manual checks only",
+                !automatic
+            );
+        }
+    }
 
     #[test]
     fn an_update_under_way_is_described_before_the_last_check() {

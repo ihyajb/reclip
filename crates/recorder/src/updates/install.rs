@@ -187,6 +187,14 @@ impl Updater {
         }
     }
 
+    /// Only the startup hold can automatically install an update. After it
+    /// ends, a download that also installs came from an explicit click.
+    pub fn cancel_automatic(&mut self, startup: bool) {
+        if self.job.as_ref().is_some_and(|job| startup || !job.apply) {
+            self.cancel();
+        }
+    }
+
     /// Stop the helper. A late result has an old number and is ignored.
     pub fn cancel(&mut self) {
         self.generation += 1;
@@ -405,6 +413,23 @@ mod tests {
         updater.handle(id, Event::Progress(50), false);
         updater.handle(id, Event::Failed(Problem::Untrusted), false);
         assert_eq!(updater.state(), Install::Ready);
+    }
+
+    #[test]
+    fn opting_out_stops_automatic_work_but_keeps_an_explicit_update() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut updater = updater(temp.path());
+        for (startup, apply) in [(true, true), (false, false)] {
+            let id = job(&mut updater, apply);
+            updater.cancel_automatic(startup);
+            assert!(!updater.busy());
+            updater.handle(id, Event::Failed(Problem::Untrusted), false);
+            assert_eq!(updater.state(), Install::Ready);
+        }
+        let id = job(&mut updater, true);
+        updater.cancel_automatic(false);
+        updater.handle(id, Event::Progress(50), false);
+        assert_eq!(updater.state(), Install::Downloading(50));
     }
 
     #[test]
