@@ -26,7 +26,7 @@ pub use export::{
     optional_encoders, trim_replay,
 };
 pub use player::{Player, Snapshot};
-pub use waveform::{WAVEFORM_BINS, waveform};
+pub use waveform::{WAVEFORM_BINS, bins as waveform_bins, waveform};
 
 /// Balance of the isolated tracks, as percentages of their recorded level.
 /// At unity, use the recorder's pre-mixed track including its peak limiter.
@@ -254,11 +254,38 @@ impl ThumbnailReader {
     pub fn open(path: &Path, max_width: u32) -> Result<Self> {
         let (info, source) = open(path)?;
         let size = info.preview_size(max_width);
+        Self::from_source(info, source, size)
+    }
+
+    /// Pictures need neither audio track roles nor the busiest second's frame
+    /// rate. Avoid re-reading those MP4 tables on every card and zoom. The
+    /// player and exporter still do all the checks in open_expected.
+    pub fn pictures_only(path: &Path, width: u32) -> Result<Self> {
+        let (info, source) = backend::open(path, None, None)?;
+        ensure!(
+            info.width > 0 && info.height > 0 && info.duration_ms > 0,
+            "No video"
+        );
+        let width = width.clamp(2, 1920);
+        let size = info.fit(width, (2 * width).min(1080));
+        Self::from_source(info, source, size)
+    }
+
+    fn from_source(info: Info, source: backend::Source, size: (u32, u32)) -> Result<Self> {
         Ok(Self {
             decoder: backend::ThumbnailSource::new(source)?,
             info,
             size,
         })
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        self.info.duration_ms
+    }
+
+    pub fn poster(&self) -> Result<Frame> {
+        self.decoder
+            .read(self.info.duration_ms / 4, self.size, &self.info, true)
     }
 
     /// Decode the nearest video frame, even between keyframes.
@@ -275,10 +302,7 @@ impl ThumbnailReader {
 /// Read metadata and one inexpensive preview image for a gallery card.
 pub fn card(path: &Path, max_width: u32) -> Result<(Info, Frame)> {
     let reader = ThumbnailReader::open(path, max_width)?;
-    let frame =
-        reader
-            .decoder
-            .read(reader.info.duration_ms / 4, reader.size, &reader.info, true)?;
+    let frame = reader.poster()?;
     Ok((reader.info, frame))
 }
 

@@ -175,7 +175,7 @@ fn seconds(ms: u64) -> String {
     format!("{:.6}", ms as f64 / 1000.0)
 }
 
-fn decode(path: &Path, ms: u64, (w, h): (u32, u32), info: &Info) -> Command {
+fn decode(path: &Path, ms: u64, size: (u32, u32), info: &Info) -> Command {
     // Accurate input seeking drops any frames preceding -ss. Compensate for
     // fractional source frame timestamps rounded to integer milliseconds.
     let target = ms.min(
@@ -183,21 +183,24 @@ fn decode(path: &Path, ms: u64, (w, h): (u32, u32), info: &Info) -> Command {
             .saturating_sub((1000.0 / info.fps).round() as u64),
     );
     let mut cmd = ffmpeg();
-    cmd.args(["-ss", &seconds(target.saturating_sub(1)), "-i"])
-        .arg(path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-an",
-            "-vf",
-            &format!("scale={w}:{h}:flags=bilinear"),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "-threads",
-            "1",
-        ]);
+    cmd.args(["-ss", &seconds(target.saturating_sub(1))]);
+    raw_video(cmd, path, size, "")
+}
+
+fn raw_video(mut cmd: Command, path: &Path, (w, h): (u32, u32), filters: &str) -> Command {
+    cmd.arg("-i").arg(path).args([
+        "-map",
+        "0:v:0",
+        "-an",
+        "-vf",
+        &format!("{filters}scale={w}:{h}:flags=bilinear"),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "-threads",
+        "1",
+    ]);
     cmd
 }
 
@@ -212,17 +215,23 @@ impl ThumbnailSource {
         &self,
         ms: u64,
         size: (u32, u32),
-        info: &Info,
+        _info: &Info,
         _keyframe: bool,
     ) -> Result<Frame> {
-        thumbnail(&self.0, ms, size, info)
+        // An average frame period can cover an entire burst of action
+        // after a long still. Keep the frames before the seek point and
+        // take the one visible at time zero on the shifted millisecond
+        // clock. Trim inside the filter so a long hold doesn't generate
+        // thousands of duplicate frames before the output limit is checked.
+        let mut cmd = ffmpeg();
+        cmd.args(["-noaccurate_seek", "-ss", &seconds(ms)]);
+        let filter = "fps=1000:start_time=0:round=near:eof_action=pass,trim=end_frame=1,";
+        thumbnail(raw_video(cmd, &self.0, size, filter), ms, size)
     }
 }
 
-fn thumbnail(path: &Path, ms: u64, (width, height): (u32, u32), info: &Info) -> Result<Frame> {
-    let output = decode(path, ms, (width, height), info)
-        .args(["-frames:v", "1", "pipe:1"])
-        .output()?;
+fn thumbnail(mut cmd: Command, ms: u64, (width, height): (u32, u32)) -> Result<Frame> {
+    let output = cmd.args(["-frames:v", "1", "pipe:1"]).output()?;
     ensure!(
         output.status.success() && output.stdout.len() == (width * height * 4) as usize,
         "Can't decode frame at {ms} ms. {}",
@@ -704,7 +713,8 @@ pub(super) fn play(
         }
         if !cursor.playing {
             let frame = if first || seek {
-                Some(thumbnail(&path, cursor.position, size, info)?)
+                let cmd = decode(&path, cursor.position, size, info);
+                Some(thumbnail(cmd, cursor.position, size)?)
             } else {
                 None
             };
