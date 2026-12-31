@@ -246,27 +246,163 @@ fn a_different_picture_size_starts_another_file() {
     assert_eq!(bookmarks(&parts[1].path), [2_000]);
 }
 
+/// Game sound from a static window with no new video frames.
+fn still(take: &mut Take, from: u64, to: u64) {
+    for time in (from * SECOND..to * SECOND).step_by((SECOND / 100) as usize) {
+        let sound = sound(START + time, PCM_FRAME);
+        take.handle(Message::Game(sound)).unwrap();
+    }
+}
+
 #[test]
-fn a_still_screen_is_held_for_a_while_and_then_shortened() {
+fn retrying_a_still_checkpoint_never_appends_the_last_picture_twice() {
     let temp = tempfile::tempdir().unwrap();
-    let quiet = |take: &mut Take, from: u64, to: u64| {
-        for time in (from * SECOND..to * SECOND).step_by((SECOND / 100) as usize) {
-            let sound = sound(START + time, PCM_FRAME);
-            take.handle(Message::Game(sound)).unwrap();
-        }
-    };
+    let mut take = take(temp.path());
+    take.handle(picture(START, true)).unwrap();
+    still(&mut take, 0, 2);
+    // Reproduce the writer state after appending its sample and failing
+    // the flush. On error the recording thread calls close(None).
+    let (_, picture) = take.pictures.front().unwrap();
+    take.current
+        .as_mut()
+        .unwrap()
+        .write_picture(picture, 0, SECOND, &mut take.scratch)
+        .unwrap();
+    let parts = close(take, None);
+    assert_eq!(lengths(&parts[0].path), [2 * 48_000; 2]);
+    let file = fs::File::open(&parts[0].path).unwrap();
+    let len = file.metadata().unwrap().len();
+    let reader = Mp4Reader::read_header(BufReader::new(file), len).unwrap();
+    assert_eq!(reader.sample_count(1).unwrap(), 1);
+}
+
+#[test]
+fn sound_and_bookmarks_continue_on_a_still_screen() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut take = take(temp.path());
+    take.plan.mix.separate_tracks = false;
     let game = Sources(true, false, false);
-    let mut first = take(temp.path());
-    feed(&mut first, 0, 2, game);
-    quiet(&mut first, 2, 12);
-    feed(&mut first, 12, 14, game);
-    // Too long to keep, and it must not pile up in memory either.
-    quiet(&mut first, 14, 200);
-    feed(&mut first, 200, 202, game);
-    // Stopped ten seconds into another still screen.
-    quiet(&mut first, 202, 212);
-    let parts = close(first, Some(212));
-    assert_eq!(lengths(&parts[0].path), [26 * 48_000; 2]);
+    feed(&mut take, 0, 2, game);
+    still(&mut take, 2, 17);
+    take.handle(Message::Bookmark(START + 17 * SECOND)).unwrap();
+    still(&mut take, 17, 40);
+    // Even if the last picture was a P-frame, only one copy goes to disk.
+    assert_eq!(take.pictures.len(), 1);
+    assert!(take.settled >= 40 * SECOND - LAG - STILL_STEP);
+    assert!(take.progress.ms.load(Ordering::Relaxed) >= 38_000);
+    let stage = &take.current.as_ref().unwrap().stage;
+    let bytes = fs::read(stage).unwrap();
+    let recovered = crashed(&bytes, temp.path()).unwrap().unwrap();
+    let ends = lengths(&recovered);
+    assert!(ends[0] >= 32 * 48_000 && ends[0].abs_diff(ends[1]) < 4096);
+    assert_eq!(bookmarks(&recovered), [17_000]);
+    // A torn final audio fragment must not leave a longer video behind.
+    let short = crashed(&bytes[..bytes.len() - 1], temp.path())
+        .unwrap()
+        .unwrap();
+    let shorter = lengths(&short);
+    assert!(shorter[0] < ends[0] && shorter[0].abs_diff(shorter[1]) < 4096);
+
+    feed(&mut take, 40, 42, game);
+    still(&mut take, 42, 52);
+    let parts = close(take, Some(52));
+    let path = &parts[0].path;
+    assert_eq!(lengths(path), [52 * 48_000; 2]);
+    assert_eq!(bookmarks(path), [17_000]);
+    let file = fs::File::open(path).unwrap();
+    let size = file.metadata().unwrap().len();
+    let mut reader = Mp4Reader::read_header(BufReader::new(file), size).unwrap();
+    assert_eq!(reader.sample_count(1).unwrap(), 200);
+    assert_eq!(
+        reader.read_sample(1, 101).unwrap().unwrap().start_time,
+        40 * 48_000
+    );
+}
+
+#[test]
+fn a_long_silent_wait_keeps_only_thirty_seconds() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut take = take(temp.path());
+    take.plan.mix.separate_tracks = false;
+    feed(&mut take, 0, 1, Sources(false, false, false));
+    take.handle(Message::Bookmark(START + 80 * SECOND)).unwrap();
+    // The first sound after a silent wait must survive the cut.
+    still(&mut take, 100, 101);
+    feed(&mut take, 101, 102, Sources(false, false, false));
+    let parts = close(take, None);
+    assert_eq!(lengths(&parts[0].path), [33 * 48_000; 2]);
+    assert_eq!(bookmarks(&parts[0].path), [31_000]);
+}
+
+#[test]
+fn a_minimize_during_a_still_screen_stops_the_audio_clock() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut take = take(temp.path());
+    take.plan.mix.separate_tracks = false;
+    take.handle(picture(START, true)).unwrap();
+    still(&mut take, 0, 12);
+    take.handle(Message::Break).unwrap();
+    still(&mut take, 90, 91);
+    take.handle(Message::Bookmark(START + 95 * SECOND)).unwrap();
+    take.handle(Message::Start(1280, 720)).unwrap();
+    feed(&mut take, 100, 101, Sources(true, false, false));
+    let parts = close(take, Some(101));
+    assert_eq!(lengths(&parts[0].path), [13 * 48_000; 2]);
+    assert_eq!(bookmarks(&parts[0].path), [12_000]);
+}
+
+#[test]
+fn resumed_audio_can_arrive_before_the_first_keyframe() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut take = take(temp.path());
+    feed(&mut take, 0, 1, Sources(false, false, false));
+    take.handle(Message::Break).unwrap();
+    let resume = START + 100 * SECOND;
+    take.handle(Message::Start(1280, 720)).unwrap();
+    // The mic precedes the new keyframe and must not leak into the old part.
+    take.handle(Message::Mic(sound(resume - FRAME, MIC_FRAME)))
+        .unwrap();
+    take.handle(Message::Game(sound(resume, PCM_FRAME)))
+        .unwrap();
+    take.handle(Message::App(chat(), sound(resume, PCM_FRAME)))
+        .unwrap();
+    take.handle(Message::ClearApp("other.exe".into(), vec![7]))
+        .unwrap();
+    take.handle(picture(resume, true)).unwrap();
+    let path = close(take, Some(101)).pop().unwrap().path;
+    assert_eq!(lengths(&path), [2 * 48_000; 2]);
+}
+
+#[test]
+fn starting_audio_is_bounded_and_still_respects_mute() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut take = take(temp.path());
+    still(&mut take, 0, 60);
+    let waiting = take.starting.as_ref().unwrap();
+    assert!(waiting.bytes <= 4 << 20 && waiting.packets.len() < 6000);
+    let first = START + 60 * SECOND;
+    take.handle(Message::Mic(sound(first, MIC_FRAME))).unwrap();
+    take.handle(Message::ClearMic).unwrap();
+    take.handle(Message::Game(sound(first, PCM_FRAME))).unwrap();
+    take.handle(picture(first, true)).unwrap();
+    let path = close(take, Some(61)).pop().unwrap().path;
+    assert_eq!(lengths(&path), [48_000; 2]);
+}
+
+#[test]
+fn late_frames_keep_their_references_and_stop_trims_pending_audio() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut take = take(temp.path());
+    take.plan.mix.separate_tracks = false;
+    take.handle(picture(START, true)).unwrap();
+    still(&mut take, 0, 10);
+    // Two frames arrived after their intended times were already on disk.
+    take.handle(picture(START + SECOND, false)).unwrap();
+    take.handle(picture(START + SECOND + FRAME, false)).unwrap();
+    assert_eq!(take.pictures.len(), 3);
+    assert_eq!(take.progress.ms.load(Ordering::Relaxed), 10_000);
+    let parts = close(take, Some(9));
+    assert_eq!(lengths(&parts[0].path), [9 * 48_000; 2]);
 }
 
 #[test]
@@ -316,6 +452,13 @@ fn a_crash_costs_only_the_end() {
     take.handle(Message::Bookmark(START + 3 * SECOND)).unwrap();
     feed(&mut take, 4, 30, ALL);
     let stage = take.current.as_ref().unwrap().stage.clone();
+    let mut first_fragment = 0;
+    for (kind, size) in layout(&stage) {
+        first_fragment += size as usize;
+        if kind == "mdat" {
+            break;
+        }
+    }
     let mut bytes = Vec::new();
     fs::File::open(stage)
         .unwrap()
@@ -330,19 +473,28 @@ fn a_crash_costs_only_the_end() {
     assert_eq!(bookmarks(&path), [3_000]);
 
     // Cut off anywhere, or with an end that never reached the drive.
+    let clipped = |bytes: &[u8], cut: usize| match crashed(bytes, out.path()) {
+        Err(_) if cut < first_fragment => {
+            // A partial first fragment has no playable footage. It must
+            // survive untouched if the drive did write something.
+            let stage = out.path().join("2026-12-31 20-15-00 Test.recording");
+            assert_eq!(fs::read(stage).unwrap(), bytes);
+            None
+        }
+        recovered => recovered.unwrap().map(|path| length(&path)),
+    };
     let mut shortest = u64::MAX;
     for cut in (0..bytes.len()).step_by(bytes.len() / 60) {
         let mut short = bytes[..cut].to_vec();
-        let recovered = crashed(&short, out.path()).unwrap();
-        let expected = recovered.map(|path| length(&path));
+        let expected = clipped(&short, cut);
+        assert_eq!(expected.is_some(), cut >= first_fragment);
         shortest = shortest.min(expected.unwrap_or(0));
         // A drive loses whole sectors, never a few bytes.
         if bytes.len() - cut < 512 {
             continue;
         }
         short.resize(bytes.len(), 0);
-        let zeros = crashed(&short, out.path()).unwrap();
-        assert_eq!(zeros.map(|path| length(&path)), expected, "cut at {cut}");
+        assert_eq!(clipped(&short, cut), expected, "cut at {cut}");
     }
     assert_eq!(shortest, 0);
 
@@ -355,6 +507,21 @@ fn a_crash_costs_only_the_end() {
     let path = crashed(&half, out.path()).unwrap().unwrap();
     assert_eq!(lengths(&path), [30 * 48_000; 5]);
     assert!(fs::read(&path).unwrap() == done);
+    // The final 16-byte write can stop after the tag, before the size.
+    half[media..media + 8].copy_from_slice(&done[media..media + 8]);
+    let path = crashed(&half, out.path()).unwrap().unwrap();
+    assert!(fs::read(&path).unwrap() == done);
+    // An otherwise valid, differently laid out file is not ours to trim.
+    let mut other = half.clone();
+    let handler = other.windows(4).position(|part| part == b"vide").unwrap();
+    other[handler..handler + 4].copy_from_slice(b"soun");
+    assert!(crashed(&other, out.path()).is_err());
+    let stage = out.path().join("2026-12-31 20-15-00 Test.recording");
+    assert!(fs::read(&stage).unwrap() == other);
+    // If even the original movie is damaged, leave the file for recovery.
+    half[media + 16..media + 24].fill(0);
+    assert!(crashed(&half, out.path()).is_err());
+    assert!(fs::read(stage).unwrap() == half);
     // Only the name was missing.
     let path = crashed(&done, out.path()).unwrap().unwrap();
     assert!(fs::read(&path).unwrap() == done);
@@ -389,6 +556,69 @@ fn recovery_only_touches_unfinished_recordings() {
         assert!(temp.path().join(name).exists(), "{name}");
     }
     assert_eq!(close(take, None).len(), 1);
+}
+
+#[test]
+fn the_queue_charges_only_whole_packets_that_reach_the_writer() {
+    let (tap, rx) = Tap::test();
+    let packet = || Message::Game(sound(START, PCM_FRAME));
+    let bytes = packet().size();
+    let pending = &tap.progress.backlog;
+    pending.store(BACKLOG - bytes, Ordering::Relaxed);
+    tap.send(packet());
+    assert_eq!(pending.load(Ordering::Relaxed), BACKLOG);
+    assert!(!tap.progress.overflow.load(Ordering::Relaxed));
+    assert_eq!(rx.try_recv().unwrap().size(), bytes);
+
+    pending.store(BACKLOG - bytes + 1, Ordering::Relaxed);
+    tap.send(packet());
+    assert!(tap.progress.overflow.load(Ordering::Relaxed));
+    assert_eq!(pending.load(Ordering::Relaxed), BACKLOG - bytes + 1);
+    tap.send(Message::Stop(START));
+    assert!(matches!(rx.try_recv(), Ok(Message::Stop(START))));
+    drop(rx);
+    pending.store(0, Ordering::Relaxed);
+    tap.send(packet());
+    assert_eq!(pending.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_long_handoff_keeps_early_audio_and_pending_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tap, rx) = Tap::test();
+    let mut replay = crate::replay::Replay::new(30);
+    replay.start(640, 360);
+    let frame = |at: u64| {
+        let Message::Picture(picture) = picture(START + at, at == 0) else {
+            unreachable!()
+        };
+        Arc::into_inner(picture).unwrap()
+    };
+    replay.push_picture(frame(0));
+    // Both sounds cross the first IDR and stop before the privacy delay.
+    replay.push_mic(sound(START - SECOND / 200, MIC_FRAME));
+    replay.push_app(&chat(), sound(START - SECOND / 200, PCM_FRAME));
+    let pending = replay.snapshot().unwrap();
+    for second in 1..10 {
+        replay.push_picture(frame(second * SECOND));
+    }
+    let game = sound(START + 9 * SECOND, PCM_FRAME);
+    let allocation = game.pcm.as_ptr();
+    replay.push_sound(game);
+    drop(replay.record(tap));
+    let mut recording = Take::new(plan(temp.path()), Arc::default());
+    let mut moved = false;
+    for message in rx.try_iter() {
+        if let Message::Game(sound) = &message {
+            moved = sound.pcm.as_ptr() == allocation;
+        }
+        recording.handle(message).unwrap();
+    }
+    assert!(moved);
+    assert_eq!(pending.mic[0].pcm.len(), 480 * MIC_FRAME);
+    assert_eq!(pending.apps[0].sounds[0].pcm.len(), 480 * PCM_FRAME);
+    let parts = close(recording, Some(10));
+    assert_eq!(lengths(&parts[0].path), [10 * 48_000; 5]);
 }
 
 #[test]

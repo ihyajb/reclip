@@ -353,12 +353,13 @@ mod tests {
     fn split_tracks_keep_trimmed_video_and_its_edit_list() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("trim.mp4");
-        let mut sound = audio(108_000, &[(1, 2), (2, 2), (3, 1)])?;
-        for (layout, scale) in [
-            ("faststart", 1000u64),
-            ("0", 10_000_000),
-            ("faststart", 2_000_000_000),
+        let tracks = [(1, 2), (2, 2), (3, 1), (4, 2)];
+        for (layout, scale, count) in [
+            ("faststart", 1000u64, 3),
+            ("0", 10_000_000, 4),
+            ("faststart", 2_000_000_000, 4),
         ] {
+            let mut sound = audio(108_000, &tracks[..count])?;
             let output = Command::new("ffmpeg")
                 .args([
                     "-nostdin",
@@ -428,8 +429,8 @@ mod tests {
             );
             let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
             let streams = info["streams"].as_array().unwrap();
-            assert_eq!(streams.len(), 4);
-            for (index, label) in LABELS.iter().enumerate() {
+            assert_eq!(streams.len(), 1 + count);
+            for (index, label) in LABELS[..count].iter().enumerate() {
                 let audio = &streams[index + 1];
                 assert_eq!(audio["tags"]["handler_name"], *label);
                 assert_eq!(audio["disposition"]["default"], u32::from(index == 0));

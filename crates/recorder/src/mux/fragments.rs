@@ -3,6 +3,7 @@
 //! ordinary index and turns everything before it into plain media data. The
 //! result is a regular MP4 without copying any video.
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom, Write},
 };
@@ -20,6 +21,8 @@ use crate::replay::SAMPLE_RATE;
 const PLACEHOLDER: &[u8; 16] = b"\x00\x00\x00\x10free\0\0\0\0\0\0\0\0";
 const BOOKMARK: &[u8; 4] = b"RCBM";
 const SOURCES: &[u8; 4] = b"RCSR";
+/// The last picture in an earlier fragment stays on screen through this time.
+const HOLD_UNTIL: &[u8; 4] = b"RCHD";
 /// Chapter lists store their count in one byte.
 pub const MAX_BOOKMARKS: usize = 255;
 /// Start a new fragment on a keyframe after this long, or without one after
@@ -57,6 +60,22 @@ impl Track {
         }
         self.duration += u64::from(sample.duration);
     }
+
+    /// Only the last sample gets longer, even if it was part of a run.
+    fn hold_until(&mut self, end: u64) -> Result<()> {
+        let (count, duration) = self.times.last_mut().context("No picture to hold")?;
+        ensure!(end >= self.duration, "Invalid picture end");
+        let start = self.duration - u64::from(*duration);
+        let longer = u32::try_from(end - start).context("The last picture was held too long")?;
+        if *count == 1 {
+            *duration = longer;
+        } else {
+            *count -= 1;
+            self.times.push((1, longer));
+        }
+        self.duration = end;
+        Ok(())
+    }
 }
 
 struct Entry {
@@ -83,6 +102,7 @@ pub struct Writer {
     /// Which of game, microphone and apps were heard at all.
     sources: [bool; 3],
     stored_sources: [bool; 3],
+    held: bool,
     media: u64,
     end: u64,
     sequence: u32,
@@ -130,6 +150,7 @@ impl Setup {
             marked: 0,
             sources: [false; 3],
             stored_sources: [false; 3],
+            held: false,
             end: media + PLACEHOLDER.len() as u64 + initial.len() as u64,
             media,
             sequence: 0,
@@ -182,6 +203,24 @@ impl Writer {
         self.end
     }
 
+    /// A still picture may already be on disk. Extend its presentation time
+    /// in the index instead of feeding a duplicate P-frame to the decoder.
+    pub fn extend_still(&mut self, start: u64, end: u64) -> Result<bool> {
+        let video = &mut self.tracks[0];
+        if start >= video.duration {
+            return Ok(false);
+        }
+        ensure!(
+            self.pending[0].samples.is_empty(),
+            "Unexpected pending picture"
+        );
+        if end > video.duration {
+            video.hold_until(end)?;
+            self.held = true;
+        }
+        Ok(true)
+    }
+
     /// Remember a moment, in samples from the start of the recording.
     pub fn mark(&mut self, time: u64) {
         if self.marks.len() < MAX_BOOKMARKS {
@@ -197,6 +236,12 @@ impl Writer {
 
     /// Notes for a later recovery. Players skip these.
     fn notes(&mut self, bytes: &mut Vec<u8>) {
+        if self.held {
+            put_box(bytes, b"free", |b| {
+                b.extend_from_slice(HOLD_UNTIL);
+                b.extend_from_slice(&self.tracks[0].duration.to_be_bytes());
+            });
+        }
         for time in &self.marks[self.marked..] {
             put_box(bytes, b"free", |b| {
                 b.extend_from_slice(BOOKMARK);
@@ -233,20 +278,26 @@ impl Writer {
                 offsets.push((index, self.end + (moof + data) as u64));
                 data += track.data.len();
             }
-            for track in &self.pending {
-                bytes.extend_from_slice(&track.data);
-            }
         }
         if bytes.is_empty() {
             return Ok(());
         }
-        if let Err(error) = self.file.write_all(&bytes) {
+        // Write the buffered tracks in order, avoiding a second copy of
+        // every encoded frame while the fragment goes to disk.
+        let result = self.file.write_all(&bytes).and_then(|()| {
+            for track in &self.pending {
+                self.file.write_all(&track.data)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
             // Leave a clean end behind, so what is there can still be finished.
             let _ = self.file.set_len(self.end);
             let _ = self.file.seek(SeekFrom::Start(self.end));
             return Err(error).context("Cannot write the recording");
         }
-        self.end += bytes.len() as u64;
+        self.end += (bytes.len() + media) as u64;
+        self.held = false;
         self.marked = self.marks.len();
         self.stored_sources = self.sources;
         for (index, offset) in offsets {
@@ -318,6 +369,7 @@ impl Writer {
     /// stays recoverable until the last step, which replaces 16 bytes.
     pub fn finish(mut self) -> Result<u64> {
         self.flush()?;
+        self.pending.clear();
         let duration = self.tracks[0].duration;
         ensure!(duration > 0, "The recording is empty");
         let index = self.index(duration)?;
@@ -364,9 +416,18 @@ impl Writer {
         header.duration = duration;
         header.timescale = SAMPLE_RATE;
         header.next_track_id = kept as u32 + 1;
-        let mut body = Vec::new();
-        header.write_box(&mut body)?;
-        for (position, (trak, track)) in self.movie.traks.iter_mut().zip(&self.tracks).enumerate() {
+        // Build the final index in one buffer. Long recordings can have
+        // millions of samples, so move each track's tables and release them
+        // before assembling the next one.
+        let mut index = Vec::from(*b"\0\0\0\0moov");
+        header.write_box(&mut index)?;
+        for (position, (mut trak, track)) in self
+            .movie
+            .traks
+            .drain(..)
+            .zip(self.tracks.drain(..))
+            .enumerate()
+        {
             trak.tkhd.version = long;
             trak.tkhd.duration = track.duration;
             trak.mdia.mdhd.version = long;
@@ -387,13 +448,13 @@ impl Writer {
                 entry.sample_delta = duration;
             }
             if position == 0 {
-                table.stss.get_or_insert_default().entries = track.keys.clone();
+                table.stss.get_or_insert_default().entries = track.keys;
             } else {
                 table.stss = None;
             }
             table.stsz.sample_size = 0;
             table.stsz.sample_count = track.sizes.len().try_into()?;
-            table.stsz.sample_sizes = track.sizes.clone();
+            table.stsz.sample_sizes = track.sizes;
             table.stsc.entries.clear();
             let mut first_sample = 1;
             let mut previous = 0;
@@ -418,19 +479,17 @@ impl Writer {
             {
                 esds.es_desc.es_id = trak.tkhd.track_id.try_into()?;
                 esds.es_desc.dec_config.buffer_size_db =
-                    track.sizes.iter().copied().max().unwrap_or(0);
+                    table.stsz.sample_sizes.iter().copied().max().unwrap_or(0);
             }
-            trak.write_box(&mut body)?;
+            trak.write_box(&mut index)?;
         }
         self.marks.retain(|&time| time <= duration);
         self.marks.sort_unstable();
         if !self.marks.is_empty() {
-            chapters(&mut body, &self.marks);
+            chapters(&mut index, &self.marks);
         }
-        let mut index = Vec::with_capacity(body.len() + 32);
-        index.extend_from_slice(&u32::try_from(body.len() + 8)?.to_be_bytes());
-        index.extend_from_slice(b"moov");
-        index.append(&mut body);
+        let size = u32::try_from(index.len())?;
+        index[..4].copy_from_slice(&size.to_be_bytes());
         if stems {
             index.extend_from_slice(if kept == 5 { APPS_MARKER } else { MARKER });
         }
@@ -559,35 +618,48 @@ pub enum Recovered {
 /// Finish a recording that was interrupted by a crash or power cut.
 pub fn recover(mut file: File) -> Result<Recovered> {
     let length = written(&mut file)?;
-    let Some(kind) = Atom::read(&mut file, 0, length)?.filter(|a| &a.kind == b"ftyp") else {
-        // Creating the file is the first step, so it may have no content yet.
-        let mut start = [0; 8];
-        file.seek(SeekFrom::Start(0))?;
-        let read = file.read(&mut start)?;
-        ensure!(start[..read].iter().all(|&b| b == 0), "Not a recording");
+    if length == 0 {
         return Ok(Recovered::Empty);
-    };
+    }
+    let kind = Atom::read(&mut file, 0, length)?
+        .filter(|a| &a.kind == b"ftyp")
+        .context("Not a recording")?;
     let media = kind.end;
-    let Some(first) = Atom::read(&mut file, media, length)? else {
-        return Ok(Recovered::Empty);
-    };
-    if &first.kind == b"mdat" {
-        let index = Atom::read(&mut file, first.end, length)?;
-        ensure!(
-            index.is_some_and(|atom| &atom.kind == b"moov"),
-            "The recording has no index"
-        );
+    let initial = media + PLACEHOLDER.len() as u64;
+    if let Some(first) = Atom::read(&mut file, media, length)?
+        && &first.kind == b"mdat"
+        && first.body == initial
+        && first.end > initial
+        && Atom::read(&mut file, first.end, length)?.is_some_and(|a| &a.kind == b"moov")
+    {
         return Ok(Recovered::Complete);
     }
+    // A torn final write may have replaced the 'free' tag with 'mdat'
+    // without its size. The original movie and fragments start at a fixed
+    // offset in either case. Never delete a file we cannot identify.
+    let atom = Atom::read(&mut file, initial, length)?
+        .filter(|a| &a.kind == b"moov")
+        .context("Missing initial recording index")?;
+    // The initial index contains just codec configuration, no samples.
+    // A damaged size must not send the parser through the whole recording.
     ensure!(
-        &first.kind == b"free" && first.end - first.start == PLACEHOLDER.len() as u64,
+        atom.end - initial <= 1 << 20,
+        "Unexpected initial index size"
+    );
+    let movie = read_movie(&mut file, &atom)?;
+    // Reclip starts with video and a mix, optionally followed by the game,
+    // mic and apps. Check that layout before touching the file in place.
+    ensure!(
+        movie.mvex.is_some()
+            && matches!(movie.traks.len(), 2 | 5)
+            && movie.traks.iter().enumerate().all(|(index, track)| {
+                track.tkhd.track_id as usize == index + 1
+                    && track.mdia.mdhd.timescale == SAMPLE_RATE
+                    && &track.mdia.hdlr.handler_type.value
+                        == if index == 0 { b"vide" } else { b"soun" }
+            }),
         "Not a recording"
     );
-    let Some(atom) = Atom::read(&mut file, first.end, length)?.filter(|a| &a.kind == b"moov")
-    else {
-        return Ok(Recovered::Empty);
-    };
-    let movie = read_movie(&mut file, &atom)?;
     let mut writer = Writer {
         tracks: movie.traks.iter().map(|_| Track::default()).collect(),
         pending: movie.traks.iter().map(|_| Pending::default()).collect(),
@@ -596,6 +668,7 @@ pub fn recover(mut file: File) -> Result<Recovered> {
         marked: 0,
         sources: [false; 3],
         stored_sources: [false; 3],
+        held: false,
         media,
         end: atom.end,
         sequence: 0,
@@ -603,6 +676,10 @@ pub fn recover(mut file: File) -> Result<Recovered> {
     };
     writer.scan(length)?;
     if writer.tracks[0].sizes.is_empty() {
+        ensure!(
+            length == atom.end,
+            "The recording has no complete fragments"
+        );
         return Ok(Recovered::Empty);
     }
     writer.file.set_len(writer.end)?;
@@ -641,14 +718,18 @@ struct Found {
     runs: Vec<(usize, u64, Vec<Entry>)>,
     marks: Vec<u64>,
     sources: [bool; 3],
+    hold_until: Option<u64>,
 }
 
 impl Writer {
     /// Rebuild the index from every complete fragment.
     fn scan(&mut self, length: u64) -> Result<()> {
-        let mut found: Vec<Found> = Vec::new();
+        // Only the last few fragments need checking. Fold earlier runs into
+        // the index as we go, without keeping a second copy of every sample.
+        let mut found = VecDeque::new();
         let mut at = self.end;
         let (mut marks, mut sources) = (Vec::new(), [false; 3]);
+        let mut hold_until = None;
         while let Some(atom) = Atom::read(&mut self.file, at, length)? {
             match &atom.kind {
                 b"free" => {
@@ -659,6 +740,10 @@ impl Writer {
                         marks.push(u64::from_be_bytes(time));
                     } else if let Some([game, mic, apps]) = note.strip_prefix(SOURCES) {
                         sources = [*game != 0, *mic != 0, *apps != 0];
+                    } else if let Some(end) = note.strip_prefix(HOLD_UNTIL)
+                        && let Ok(end) = end.try_into()
+                    {
+                        hold_until = Some(u64::from_be_bytes(end));
                     } else {
                         break;
                     }
@@ -675,53 +760,67 @@ impl Writer {
                     else {
                         break;
                     };
-                    found.push(Found {
+                    found.push_back(Found {
                         end: data.end,
                         runs,
                         marks: std::mem::take(&mut marks),
                         sources,
+                        hold_until: hold_until.take(),
                     });
+                    if found.len() > CHECKED_FRAGMENTS
+                        && let Some(fragment) = found.pop_front()
+                    {
+                        self.include(fragment)?;
+                    }
                     at = data.end;
                 }
                 // A crash while finishing leaves a second index here.
                 _ => break,
             }
         }
-        let checked = found.len().saturating_sub(CHECKED_FRAGMENTS);
-        let mut good = found.len();
-        for (index, fragment) in found.iter().enumerate().skip(checked) {
-            if !self.intact(fragment)? {
-                good = index;
+        let mut sample = Vec::new();
+        for fragment in found {
+            if !self.intact(&fragment, &mut sample)? {
                 break;
             }
-        }
-        found.truncate(good);
-        for fragment in found {
-            for (index, offset, samples) in fragment.runs {
-                let track = &mut self.tracks[index];
-                track.chunks.push((offset, samples.len() as u32));
-                for sample in &samples {
-                    track.add(sample, index == 0);
-                }
-            }
-            self.marks.extend(fragment.marks);
-            self.sources = fragment.sources;
-            self.end = fragment.end;
-            self.sequence += 1;
+            self.include(fragment)?;
         }
         self.marks.truncate(MAX_BOOKMARKS);
         Ok(())
     }
 
+    fn include(&mut self, fragment: Found) -> Result<()> {
+        // A torn final fragment must not lengthen the previous one.
+        if let Some(end) = fragment.hold_until {
+            self.tracks[0].hold_until(end)?;
+        }
+        for (index, offset, samples) in fragment.runs {
+            let track = &mut self.tracks[index];
+            track.chunks.push((offset, samples.len() as u32));
+            for sample in &samples {
+                track.add(sample, index == 0);
+            }
+        }
+        self.marks.extend(fragment.marks);
+        self.sources = fragment.sources;
+        self.end = fragment.end;
+        self.sequence += 1;
+        Ok(())
+    }
+
     /// Check that the samples made it to the drive, not just their sizes.
-    fn intact(&mut self, fragment: &Found) -> Result<bool> {
+    fn intact(&mut self, fragment: &Found, bytes: &mut Vec<u8>) -> Result<bool> {
         for (index, offset, samples) in &fragment.runs {
-            let mut at = *offset;
+            self.file.seek(SeekFrom::Start(*offset))?;
             for sample in samples {
-                self.file.seek(SeekFrom::Start(at))?;
-                at += u64::from(sample.size);
-                let mut bytes = vec![0; sample.size as usize];
-                self.file.read_exact(&mut bytes)?;
+                // Don't allocate gigabytes based on an unverified length.
+                // Return an error so the original file stays untouched.
+                ensure!(
+                    sample.size <= 64 << 20,
+                    "Unexpectedly large recording sample"
+                );
+                bytes.resize(sample.size as usize, 0);
+                self.file.read_exact(bytes)?;
                 let valid = if *index == 0 {
                     let mut rest = bytes.as_slice();
                     while let Some((size, unit)) = rest.split_first_chunk::<4>() {

@@ -33,9 +33,11 @@ use crate::{
 const EXTENSION: &str = "recording";
 /// Long enough to cover the time between two looks for blocked apps.
 const LAG: u64 = 6 * SECOND;
-/// Windows sends no pictures while nothing on screen changes. Show the last one
-/// for this long. After that, leave the rest of the wait out.
+/// Only shorten a wait when both the screen and the audio have gone quiet.
 const HOLD: u64 = 30 * SECOND;
+/// While the screen is still, commit sound in batches instead of waking the
+/// muxer for every audio packet.
+const STILL_STEP: u64 = 2 * SECOND;
 const BACKLOG: usize = 512 * 1024 * 1024;
 /// Refuse to start below the first limit, and stop at the second.
 pub const SPACE_TO_START: u64 = 2 << 30;
@@ -65,8 +67,8 @@ pub enum Message {
 impl Message {
     fn size(&self) -> usize {
         match self {
-            Self::Picture(picture) => picture.data.len(),
-            Self::Game(s) | Self::Mic(s) | Self::App(_, s) => s.pcm.len(),
+            Self::Picture(picture) => picture.data.capacity(),
+            Self::Game(s) | Self::Mic(s) | Self::App(_, s) => s.pcm.capacity(),
             _ => 0,
         }
     }
@@ -92,12 +94,22 @@ pub struct Tap {
 impl Tap {
     pub fn send(&self, message: Message) {
         let size = message.size();
-        if size > 0 && self.progress.backlog.fetch_add(size, Ordering::Relaxed) > BACKLOG {
-            // Losing a picture would break the ones after it.
+        let backlog = &self.progress.backlog;
+        if size > 0
+            && backlog
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(size).filter(|&total| total <= BACKLOG)
+                })
+                .is_err()
+        {
+            // Reject the entire packet without charging it. The writer must
+            // stop since losing a picture would break the ones after it.
             self.progress.overflow.store(true, Ordering::Relaxed);
             return;
         }
-        let _ = self.tx.send(message);
+        if self.tx.send(message).is_err() && size > 0 {
+            backlog.fetch_sub(size, Ordering::Relaxed);
+        }
     }
 
     #[cfg(test)]
@@ -254,6 +266,80 @@ struct Current {
     parameters: (Vec<u8>, Vec<u8>),
 }
 
+impl Current {
+    fn write_picture(
+        &mut self,
+        picture: &Picture,
+        from: u64,
+        to: u64,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        let (from, to) = (mux::samples(from), mux::samples(to));
+        if !self.out.extend_still(from, to)? {
+            let sample = mux::avc_sample(picture, from, to, std::mem::take(scratch))?;
+            self.out.put(1, &sample)?;
+            *scratch = sample.bytes.into();
+        }
+        Ok(())
+    }
+}
+
+/// Audio capture can start sooner than the video encoder. Keep a short,
+/// bounded lead until the first usable picture gives us a start time.
+#[derive(Default)]
+struct Starting {
+    packets: VecDeque<Message>,
+    bytes: usize,
+}
+
+impl Starting {
+    /// Buffer only audio and apply privacy changes to both the old mix and
+    /// the packets waiting for the new picture.
+    fn handle(&mut self, message: Message) -> Option<Message> {
+        match &message {
+            Message::Game(_) | Message::Mic(_) | Message::App(_, _) => {
+                self.bytes += message.size();
+                self.packets.push_back(message);
+                while (self.bytes > 4 << 20 || self.packets.len() > 4096)
+                    && let Some(removed) = self.packets.pop_front()
+                {
+                    self.bytes -= removed.size();
+                }
+                return None;
+            }
+            Message::ClearGame => self.clear(|p| matches!(p, Message::Game(_))),
+            Message::ClearMic => self.clear(|p| matches!(p, Message::Mic(_))),
+            Message::ClearApps => self.clear(|p| matches!(p, Message::App(..))),
+            Message::ClearApp(exe, shared) => self.clear(|p| match p {
+                Message::App(id, _) => id.exe.eq_ignore_ascii_case(exe) || shared.contains(&id.pid),
+                _ => false,
+            }),
+            Message::TrimApp(id, recent) => {
+                let time = |p: &Message| match p {
+                    Message::App(app, s) if app == id => Some(s.pts),
+                    _ => None,
+                };
+                if let Some(end) = self.packets.iter().rev().find_map(time) {
+                    let from = end.saturating_sub((recent.as_nanos() / 100) as u64);
+                    self.clear(|p| time(p).is_some_and(|t| t >= from));
+                }
+            }
+            _ => {}
+        }
+        Some(message)
+    }
+
+    fn clear(&mut self, remove: impl Fn(&Message) -> bool) {
+        self.packets.retain(|packet| {
+            if remove(packet) {
+                self.bytes -= packet.size();
+                return false;
+            }
+            true
+        });
+    }
+}
+
 /// Puts packets on the timeline of the file. A capture that ended and started
 /// again continues where it left off, without the wait in between.
 struct Take {
@@ -262,12 +348,19 @@ struct Take {
     current: Option<Current>,
     /// The clock at the start of the file, moved along by every cut.
     origin: u64,
+    /// File time through the last audio packet and through the settled mix.
+    audio_end: u64,
+    settled: u64,
     /// Pictures whose turn hasn't come. The newest one always stays here,
     /// since the next one decides how long it is shown.
     pictures: VecDeque<(u64, Arc<Picture>)>,
     size: (u32, u32),
     /// Only a keyframe from the next encoder can continue.
     broken: bool,
+    /// Populated after Start, never while paused or minimized.
+    starting: Option<Starting>,
+    /// Absolute timestamp of the first picture after the latest Start.
+    audio_start: u64,
     marks: Vec<u64>,
     scratch: Vec<u8>,
     finished: Vec<Part>,
@@ -281,9 +374,13 @@ impl Take {
             progress,
             current: None,
             origin: 0,
+            audio_end: 0,
+            settled: 0,
             pictures: VecDeque::new(),
             size: (0, 0),
             broken: true,
+            starting: None,
+            audio_start: 0,
             marks: Vec::new(),
             scratch: Vec::new(),
             finished: Vec::new(),
@@ -291,14 +388,32 @@ impl Take {
         }
     }
 
-    fn handle(&mut self, message: Message) -> Result<()> {
+    fn handle(&mut self, mut message: Message) -> Result<()> {
+        if let Some(start) = &mut self.starting {
+            let Some(control) = start.handle(message) else {
+                return Ok(());
+            };
+            message = control;
+        }
         match message {
             Message::Start(width, height) => {
                 self.size = (width, height);
                 self.interrupted();
+                self.starting = Some(Starting::default());
             }
             Message::Break => self.interrupted(),
-            Message::Picture(picture) => self.picture(picture)?,
+            Message::Picture(picture) => {
+                let pts = picture.pts;
+                self.picture(picture)?;
+                if !self.broken
+                    && let Some(start) = self.starting.take()
+                {
+                    self.audio_start = pts;
+                    for packet in start.packets {
+                        self.handle(packet)?;
+                    }
+                }
+            }
             Message::Bookmark(now) => {
                 let time = match self.newest() {
                     None => 0,
@@ -319,17 +434,17 @@ impl Take {
                 self.plan.apps = apps;
             }
             Message::Game(sound) => {
-                if let Some((audio, sound)) = self.sound::<PCM_FRAME>(sound) {
+                if let Some((audio, sound)) = self.sound::<PCM_FRAME>(sound)? {
                     audio.push_game(sound);
                 }
             }
             Message::Mic(sound) => {
-                if let Some((audio, sound)) = self.sound::<MIC_FRAME>(sound) {
+                if let Some((audio, sound)) = self.sound::<MIC_FRAME>(sound)? {
                     audio.push_mic(sound);
                 }
             }
             Message::App(id, sound) => {
-                if let Some((audio, sound)) = self.sound::<PCM_FRAME>(sound) {
+                if let Some((audio, sound)) = self.sound::<PCM_FRAME>(sound)? {
                     audio.push_app(id, sound);
                 }
             }
@@ -365,37 +480,72 @@ impl Take {
 
     fn interrupted(&mut self) {
         self.broken = true;
+        self.starting = None;
         self.progress.waiting.store(true, Ordering::Relaxed);
     }
 
-    /// Where the newest picture ends when nothing follows it.
-    fn newest(&self) -> Option<u64> {
+    fn picture_end(&self) -> Option<u64> {
         let (time, picture) = self.pictures.back()?;
         Some(time + picture.duration.clamp(1, SECOND))
     }
 
-    /// Move a packet to the time of the file, without anything from before it.
-    fn sound<const FRAME: usize>(&mut self, mut sound: Sound) -> Option<(&mut LiveAudio, Sound)> {
-        let last = self.pictures.back()?.0;
-        let current = self.current.as_mut()?;
-        if let Some(early) = self.origin.checked_sub(sound.pts).filter(|&t| t > 0) {
-            let frames = (early * u64::from(SAMPLE_RATE)).div_ceil(SECOND) as usize;
-            if frames * FRAME >= sound.pcm.len() {
-                return None;
+    /// An unchanged window may send no new pictures while someone is talking.
+    fn newest(&self) -> Option<u64> {
+        Some(self.picture_end()?.max(self.audio_end))
+    }
+
+    /// A wait also shifts bookmarks that arrived before the next packet.
+    fn cut(&mut self, from: u64, to: u64) {
+        for mark in &mut self.marks {
+            if *mark > from {
+                *mark = mark.saturating_sub(to - from).max(from);
             }
-            sound.pcm.drain(..frames * FRAME);
-            sound.pts = 0;
-        } else {
-            sound.pts -= self.origin;
         }
-        // Nothing changes on screen. That wait won't be in the file, so don't
-        // collect its sound either.
-        if sound.pts > last + HOLD + SECOND {
-            current
-                .audio
-                .discard(last + SECOND, sound.pts.saturating_sub(2 * SECOND));
+        self.origin += to - from;
+    }
+
+    fn limit_silence(&mut self, time: u64) -> u64 {
+        let limit = self.newest().unwrap_or(time) + HOLD;
+        if time > limit {
+            self.cut(limit, time);
+            return limit;
         }
-        Some((&mut current.audio, sound))
+        time
+    }
+
+    /// Move a packet to the time of the file, without anything from before it.
+    fn sound<const FRAME: usize>(
+        &mut self,
+        mut sound: Sound,
+    ) -> Result<Option<(&mut LiveAudio, Sound)>> {
+        if self.broken || sound.pcm.is_empty() || !sound.pcm.len().is_multiple_of(FRAME) {
+            return Ok(None);
+        }
+        let start = self.audio_start.max(self.origin);
+        if sound.pts < start {
+            let early = start - sound.pts;
+            let frames = early
+                .saturating_mul(u64::from(SAMPLE_RATE))
+                .div_ceil(SECOND);
+            if frames >= (sound.pcm.len() / FRAME) as u64 {
+                return Ok(None);
+            }
+            sound.pcm.drain(..frames as usize * FRAME);
+            sound.pts = start;
+        }
+        sound.pts = self.limit_silence(sound.pts - self.origin);
+        let frames = (sound.pcm.len() / FRAME) as u64;
+        let end = sound.pts + frames * SECOND / u64::from(SAMPLE_RATE);
+        let report = end / SECOND > self.audio_end / SECOND;
+        self.audio_end = self.audio_end.max(end);
+        if end >= self.settled + LAG + STILL_STEP {
+            self.settle(end - LAG)?;
+        }
+        if report {
+            self.report(end.max(self.pictures.back().map_or(0, |p| p.0)));
+        }
+        let current = self.current.as_mut().context("No open recording")?;
+        Ok(Some((&mut current.audio, sound)))
     }
 
     fn picture(&mut self, picture: Arc<Picture>) -> Result<()> {
@@ -413,12 +563,21 @@ impl Take {
             self.progress.waiting.store(false, Ordering::Relaxed);
             return Ok(());
         }
-        let last = self.pictures.back().context("Missing picture")?.0;
-        let Some(mut time) = picture.pts.checked_sub(self.origin) else {
+        let (last, previous) = self.pictures.back().context("Missing picture")?;
+        if picture.pts <= previous.pts {
             return Ok(());
-        };
-        if mux::samples(time) <= mux::samples(last) {
-            return Ok(());
+        }
+        // The encoder can catch up after sound has already reached disk.
+        // Give late frames at least one sample each. Dropping a P-frame
+        // would break the pictures that depend on it.
+        let earliest = *last + SECOND.div_ceil(u64::from(SAMPLE_RATE));
+        let mut time = picture
+            .pts
+            .saturating_sub(self.origin)
+            .max(earliest)
+            .max(self.settled);
+        if !self.broken {
+            time = self.limit_silence(time);
         }
         let end = self.newest().unwrap_or(time).min(time);
         // One track has one decoder configuration.
@@ -438,29 +597,26 @@ impl Take {
                 .into_iter()
                 .partition::<Vec<_>, _>(|&mark| mark < time);
             self.marks = before;
-            let finished = self.finish(end);
+            let finished = self.finish(if self.broken { end } else { time });
             self.marks = after.into_iter().map(|mark| mark - time).collect();
             self.origin = picture.pts;
+            self.audio_end = self.audio_end.saturating_sub(time);
+            self.settled = 0;
             self.current = Some(next);
             time = 0;
             finished?;
-        } else if self.broken || time - last > HOLD {
+        } else if self.broken {
             if let Some(current) = &mut self.current {
                 current.audio.splice(end, time);
             }
-            for mark in &mut self.marks {
-                if *mark > end {
-                    *mark = mark.saturating_sub(time - end).max(end);
-                }
-            }
-            self.origin += time - end;
+            self.cut(end, time);
             time = end;
         }
         self.broken = false;
         self.progress.waiting.store(false, Ordering::Relaxed);
         self.pictures.push_back((time, picture));
         self.settle(time.saturating_sub(LAG))?;
-        self.report(time);
+        self.report(time.max(self.audio_end));
         Ok(())
     }
 
@@ -478,16 +634,15 @@ impl Take {
 
     /// Write everything up to this time.
     fn settle(&mut self, until: u64) -> Result<()> {
+        if until <= self.settled {
+            return Ok(());
+        }
         let current = self.current.as_mut().context("No open recording")?;
         while let [Some((time, picture)), Some((next, _))] =
             [self.pictures.front(), self.pictures.get(1)]
             && *next <= until
         {
-            let bytes = std::mem::take(&mut self.scratch);
-            let (time, next) = (mux::samples(*time), mux::samples(*next));
-            let sample = mux::avc_sample(picture, time, next, bytes)?;
-            current.out.put(1, &sample)?;
-            self.scratch = sample.bytes.into();
+            current.write_picture(picture, *time, *next, &mut self.scratch)?;
             self.pictures.pop_front();
         }
         let heard = current
@@ -500,6 +655,16 @@ impl Take {
             }
             mark > until
         });
+        // Keep the last picture as a reference. A crash during a still scene
+        // should lose only the newest seconds of sound, just like gameplay.
+        if self.pictures.len() == 1
+            && let Some((time, picture)) = self.pictures.front()
+            && mux::samples(until) > mux::samples(*time)
+        {
+            current.write_picture(picture, *time, until, &mut self.scratch)?;
+            current.out.flush()?;
+        }
+        self.settled = until;
         Ok(())
     }
 
@@ -530,14 +695,11 @@ impl Take {
         let Some(mut current) = self.current.take() else {
             return Ok(());
         };
-        let end = mux::samples(end);
         while let Some((time, picture)) = self.pictures.pop_front() {
-            let next = self.pictures.front().map_or(end, |p| mux::samples(p.0));
-            let bytes = std::mem::take(&mut self.scratch);
-            let sample = mux::avc_sample(&picture, mux::samples(time), next, bytes)?;
-            current.out.put(1, &sample)?;
-            self.scratch = sample.bytes.into();
+            let next = self.pictures.front().map_or(end, |p| p.0);
+            current.write_picture(&picture, time, next, &mut self.scratch)?;
         }
+        let end = mux::samples(end);
         let heard = current.audio.finish(&mut current.out, end)?;
         current.out.heard(heard);
         for mark in self.marks.drain(..) {
@@ -556,15 +718,23 @@ impl Take {
 
     /// The player may press stop while nothing moves on screen.
     fn close(&mut self, now: Option<u64>) -> Result<()> {
-        let Some(mut end) = self.newest() else {
+        let Some(picture_end) = self.picture_end() else {
             return Ok(());
         };
+        if now.is_none()
+            && self.pictures.len() == 1
+            && let Some(current) = &mut self.current
+        {
+            // A failed still checkpoint leaves the held sample in the
+            // pending fragment. Retry it before extending the same frame.
+            current.out.flush()?;
+        }
+        let mut end = picture_end.max(self.audio_end);
         let now = now.and_then(|now| now.checked_sub(self.origin));
         if let Some(now) = now
             && !self.broken
-            && now <= self.pictures.back().map_or(0, |p| p.0) + HOLD
         {
-            end = end.max(now);
+            end = now.min(end + HOLD).max(picture_end).max(self.settled);
         }
         self.finish(end)
     }

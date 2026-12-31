@@ -58,11 +58,6 @@ impl<const FRAME: usize> CursorPcm<FRAME> {
         }
     }
 
-    /// Drop packets that start in this stretch, leaving the others in place.
-    fn discard(&mut self, from: u64, to: u64) {
-        self.packets.retain(|s| s.pts < from || s.pts >= to);
-    }
-
     fn push(&mut self, sound: Sound) {
         let ordered = self.packets.back().is_none_or(|last| last.pts < sound.pts);
         if ordered && !sound.pcm.is_empty() && sound.pcm.len().is_multiple_of(FRAME) {
@@ -203,15 +198,6 @@ impl LiveAudio {
         pcm.mic.splice(from, to);
         for app in &mut pcm.apps {
             app.cursor.splice(from, to);
-        }
-    }
-
-    pub fn discard(&mut self, from: u64, to: u64) {
-        let pcm = &mut self.writer.pcm;
-        pcm.playback.discard(from, to);
-        pcm.mic.discard(from, to);
-        for app in &mut pcm.apps {
-            app.cursor.discard(from, to);
         }
     }
 
