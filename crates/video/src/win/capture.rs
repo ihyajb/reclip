@@ -281,9 +281,11 @@ impl Capture {
     fn choose_source(&mut self, emit: &mut impl FnMut(Event)) -> Result<()> {
         let wanted = self.policy.wanted();
         match (&self.source, wanted) {
-            (Source::Window(_), Some(monitor)) => {
+            // Let WGC report a changed size before allocating a second GPU
+            // device and asking for a duplication that cannot match yet.
+            (Source::Window(_), Some(display)) if display.fits(self.size) => {
                 let opened =
-                    Monitor::new(self.target, monitor, &self.graphics, self.size, self.fps);
+                    Monitor::new(self.target, display, &self.graphics, self.size, self.fps);
                 match opened {
                     Ok(monitor) => {
                         self.source = Source::Monitor(Box::new(monitor));
@@ -293,7 +295,7 @@ impl Capture {
                         });
                     }
                     Err(e) => {
-                        self.policy.failed();
+                        self.policy.failed(display);
                         emit(Event::SourceChanged {
                             monitor: false,
                             error: Some(format!("{e:#}")),
@@ -301,18 +303,24 @@ impl Capture {
                     }
                 }
             }
-            (Source::Monitor(_), None) => self.use_window(None, emit)?,
+            (Source::Monitor(monitor), current) if !monitor.display.still_covered(current) => {
+                // Drop the old output and all queued copies. The next poll can
+                // start duplication on the new display if the game still fits.
+                self.use_window(None, emit)?;
+            }
             _ => {}
         }
         Ok(())
     }
 
     fn use_window(&mut self, error: Option<String>, emit: &mut impl FnMut(Event)) -> Result<()> {
-        let window = Window::new(&self.item, &self.device, self.item.Size()?)?;
+        let size = self.item.Size()?;
+        let window = Window::new(&self.item, &self.device, size)?;
         if self.requested_hide {
             let _ = window.session.SetIsBorderRequired(false);
         }
         window.start(self.fps)?;
+        self.size = size.try_into().unwrap_or(self.size);
         self.source = Source::Window(window);
         emit(Event::SourceChanged {
             monitor: false,
@@ -333,8 +341,15 @@ impl Capture {
                         size: self.size,
                     })),
                     Err(e) => {
-                        self.policy.failed();
-                        self.use_window(Some(format!("{e:#}")), emit)?;
+                        // Losing focus or moving during the copy is an ordinary
+                        // switch, not a reason to back off on the new display.
+                        let error = if monitor.display.still_covered(self.policy.wanted()) {
+                            self.policy.failed(monitor.display);
+                            Some(format!("{e:#}"))
+                        } else {
+                            None
+                        };
+                        self.use_window(error, emit)?;
                         Ok(None)
                     }
                 };
