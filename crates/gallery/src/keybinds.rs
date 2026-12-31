@@ -111,7 +111,7 @@ fn assign(settings: &Settings, target: Target, trigger: Trigger) -> Result<Comma
     const TAKEN: &str = "Another keybind already uses that.";
     let list = &settings.shortcuts;
     let row = match target {
-        Target::Record if list.iter().any(|s| s.trigger == trigger) => return Err(TAKEN),
+        Target::Record if trigger.saves_replay(list) => return Err(TAKEN),
         Target::Record => return Ok(Command::SetRecordKey(Some(trigger))),
         _ if settings.record_key == Some(trigger) => return Err(TAKEN),
         Target::Save(row) => Some(row),
@@ -132,7 +132,7 @@ impl Gallery {
         let (send, chords) = async_channel::bounded(1);
         let timer = cx.background_executor().clone();
         let reader = cx.background_executor().spawn(async move {
-            let mut pads = Pads::default();
+            let mut pads: Pads = Default::default();
             let mut held: [Chord; 4] = Default::default();
             // A button that is already down belongs to something else.
             let mut idle = false;
@@ -424,15 +424,22 @@ impl Gallery {
 
     fn record_keybind(&self, cx: &mut Context<Self>) -> Div {
         let settings = &self.snapshot.settings;
-        let key = settings.record_key;
+        let key = settings
+            .record_key
+            .filter(|t| !t.saves_replay(&settings.shortcuts));
         let hourly = settings.hourly_bytes() as f64 / 1e9;
         let note = self.key_note(
             |target| target == Target::Record,
             key.into_iter(),
-            format!(
-                "Records to your clips folder until you stop it, about {hourly:.1} GB an hour. \
-                 The replay pauses meanwhile."
-            ),
+            if key.is_none() && Trigger::ALT_F8.saves_replay(&settings.shortcuts) {
+                "Alt+F8 saves a replay. Choose another key here or use Record and Stop in Reclip."
+                    .into()
+            } else {
+                format!(
+                    "Records to your clips folder until you stop it, about {hourly:.1} GB an hour. \
+                     The replay pauses meanwhile."
+                )
+            },
         );
         column()
             .flex_shrink_0()

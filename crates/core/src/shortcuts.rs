@@ -300,6 +300,10 @@ impl Trigger {
         Ok(Self::Pad(buttons & known))
     }
 
+    pub fn saves_replay(self, shortcuts: &[Shortcut]) -> bool {
+        shortcuts.iter().any(|save| save.trigger == self)
+    }
+
     /// Windows tells us about keys. Buttons have to be read regularly.
     pub fn polled(self) -> bool {
         !matches!(self, Self::Key(..))

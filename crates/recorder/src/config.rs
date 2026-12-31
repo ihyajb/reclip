@@ -73,6 +73,11 @@ pub fn load(path: &Path) -> Result<Preferences> {
         settings.shortcuts = list;
     }
     settings.shortcuts = valid_shortcuts(&settings.shortcuts);
+    // Settings saved before full recording can already use Alt+F8 for
+    // replays. Preserve that action without claiming another global key.
+    settings.record_key = settings
+        .record_key
+        .filter(|key| !key.saves_replay(&settings.shortcuts));
     settings.custom_quality = settings.custom_quality.clamped();
     settings.apps = sound_apps(&settings.apps)?;
     settings.buffer_seconds = settings.buffer_seconds.clamp(MIN_SECONDS, MAX_SECONDS);
@@ -390,6 +395,44 @@ mod tests {
             .to_vec();
         store(&path, &pref).unwrap();
         assert_eq!(load(&path).unwrap(), pref);
+    }
+
+    #[test]
+    fn upgrading_keeps_the_save_action_and_disarms_a_conflicting_record_key() {
+        use reclip_core::{Action, Trigger};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        for (json, seconds) in [
+            (r#"{"save_key":"Alt+F8"}"#, None),
+            (
+                r#"{"shortcuts":[{"trigger":"alt+f8","seconds":15}]}"#,
+                Some(15),
+            ),
+            (
+                r#"{"shortcuts":[{"trigger":"Alt+F8"}],"record_key":"Alt+F8"}"#,
+                None,
+            ),
+        ] {
+            fs::write(&path, json).unwrap();
+            let pref = load(&path).unwrap();
+            assert_eq!(pref.settings.record_key, None);
+            let binds = pref.settings.binds();
+            assert_eq!(binds.len(), 1);
+            assert_eq!(binds[0].trigger, Trigger::ALT_F8);
+            assert_eq!(binds[0].action, Action::Save(seconds));
+            store(&path, &pref).unwrap();
+            assert_eq!(load(&path).unwrap(), pref);
+        }
+        fs::write(&path, r#"{"save_key":"F8"}"#).unwrap();
+        assert_eq!(
+            load(&path).unwrap().settings.record_key,
+            Some(Trigger::ALT_F8)
+        );
+        fs::write(&path, r#"{"save_key":"Alt+F8","record_key":"F9"}"#).unwrap();
+        let settings = load(&path).unwrap().settings;
+        assert_eq!(settings.record_key, Some("F9".parse().unwrap()));
+        assert_eq!(settings.binds()[1].action, Action::Record);
     }
 
     #[test]

@@ -1450,8 +1450,23 @@ impl Controller {
                 return Ok(());
             }
             Command::SetAuto(enabled) => settings.auto = enabled,
-            Command::SetShortcuts(list) => settings.shortcuts = valid_shortcuts(&list),
-            Command::SetRecordKey(key) => settings.record_key = key,
+            Command::SetShortcuts(list) => {
+                let shortcuts = valid_shortcuts(&list);
+                ensure!(
+                    settings
+                        .record_key
+                        .is_none_or(|key| !key.saves_replay(&shortcuts)),
+                    "That key already starts and stops a full recording."
+                );
+                settings.shortcuts = shortcuts;
+            }
+            Command::SetRecordKey(key) => {
+                ensure!(
+                    key.is_none_or(|key| !key.saves_replay(&settings.shortcuts)),
+                    "That key already saves a replay."
+                );
+                settings.record_key = key;
+            }
             Command::EditShortcuts(listening) => {
                 self.listening = listening && self.gallery.is_some();
                 return Ok(());

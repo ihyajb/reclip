@@ -372,7 +372,9 @@ impl Snapshot {
     pub fn record_key(&self) -> Option<String> {
         self.settings
             .record_key
-            .filter(|key| !self.busy_shortcuts.contains(key))
+            .filter(|key| {
+                !key.saves_replay(&self.settings.shortcuts) && !self.busy_shortcuts.contains(key)
+            })
             .map(|key| key.to_string())
     }
 
@@ -384,9 +386,9 @@ impl Snapshot {
 
     pub fn conflicts(&self) -> impl Iterator<Item = &Trigger> {
         let saves = &self.settings.shortcuts;
-        self.busy_shortcuts.iter().filter(move |&&busy| {
-            busy != Trigger::ALT_F8 || saves.iter().any(|save| save.trigger == busy)
-        })
+        self.busy_shortcuts
+            .iter()
+            .filter(move |&&busy| busy != Trigger::ALT_F8 || busy.saves_replay(saves))
     }
 
     /// The first working shortcut that saves the whole replay, as Save replay does.
@@ -581,6 +583,20 @@ mod tests {
         state.settings.shortcuts.truncate(1);
         assert_eq!(state.visible_key(), None);
         assert!(!state.shortcut_conflict());
+    }
+
+    #[test]
+    fn the_record_button_only_advertises_a_working_record_key() {
+        let mut state = Snapshot::default();
+        assert_eq!(state.record_key().as_deref(), Some("Alt+F8"));
+        state.busy_shortcuts.push(Trigger::ALT_F8);
+        assert!(state.record_key().is_none());
+        state.busy_shortcuts.clear();
+        // An older recorder may send a snapshot with both actions on one key.
+        state.settings.shortcuts = vec![Shortcut::whole_replay(Trigger::ALT_F8)];
+        assert_eq!(state.visible_key().as_deref(), Some("Alt+F8"));
+        assert!(state.record_key().is_none());
+        assert_eq!(state.settings.binds()[0].action, Action::Save(None));
     }
 
     #[test]
