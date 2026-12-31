@@ -4099,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "reclip-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "directories",
@@ -4114,7 +4114,7 @@ dependencies = [
 
 [[package]]
 name = "reclip-gallery"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-channel",
  "chrono",
@@ -4134,7 +4134,7 @@ dependencies = [
 
 [[package]]
 name = "reclip-media"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4146,7 +4146,7 @@ dependencies = [
 
 [[package]]
 name = "reclip-recorder"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4167,7 +4167,7 @@ dependencies = [
 
 [[package]]
 name = "reclip-video"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "memchr",
