@@ -256,6 +256,49 @@ The table shows medians from three runs of each player using one 1080p60 clip on
 
 The [replay catalog](../crates/core/src/library/catalog.rs) stores metadata in a local per-folder file. The writer captures file identity from the staged MP4, then verifies the published file before marking it eligible for cleanup. It checks at most four older metadata entries per save for stale paths. With the limit off, indexing a save does no directory scan. The tray starts a temporary worker for cleanup and pauses it when opening the gallery. It waits for any ongoing shell move to finish before showing the folder.
 
+## Preview caching after 0.5.1
+
+The [preview cache](../crates/gallery/src/preview_cache.rs) stores a JPEG per card, a 4 × 3 JPEG sheet for each complete, unzoomed timeline and waveform heights for the last mix. All folders share the [limit set in Storage](guide.md#preview-cache), initially 128 MB. A count limit of 12,288 files also bounds the index. If either limit is exceeded, cleanup removes older entries until usage falls to 90% of both limits. Reads update recency in memory for that session. Reopening a gallery uses the files' write times.
+
+A new clip still needs decoding. Windows uses one [GetThumbnailAsync call](https://learn.microsoft.com/en-us/uwp/api/windows.media.editing.mediacomposition.getthumbnailasync?view=winrt-26100) per timestamp because [batch thumbnail requests can repeat a frame](https://github.com/microsoft/WindowsAppSDK/issues/5049). The gallery fills the start, middle and end first. If you open a recent save during preparation, it keeps the finished cells. The image and waveform workers ask Windows for [below-normal thread priority](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority). The recorder has no preview decoder.
+
+### Gallery measurements
+
+We compared gallery builds from 0.5.1 (`a77adf1`) and the 0.5.2 branch (`be7d635`). Each of seven rounds launched three fresh processes. The first visit to the branch started with an empty preview directory. The second reused that directory. The baseline ran before or after that pair in alternating rounds. We left the OS file cache alone between runs.
+
+| Median of seven runs | 0.5.1 | First visit | Cached restart |
+| --- | ---: | ---: | ---: |
+| Launch to eight visible cards | 2,340 ms | 2,376 ms | 324 ms |
+| Click to 12 visible timeline frames | 2,412 ms | 2,312 ms | 136 ms |
+| Gallery CPU time including decoders | 3,090 ms | 3,100 ms | 400 ms |
+| Gallery resident memory | 155,432 KiB | 156,040 KiB | 159,612 KiB |
+| Gallery anonymous resident memory | 41,764 KiB | 41,856 KiB | 42,356 KiB |
+
+These medians come from a 1160 × 762 Linux gallery with software rendering on Xvfb and release builds with link-time optimization disabled. The eight files were copies of a 30-second 1080p60 FFmpeg test pattern with H.264 at about 12 Mbps, one keyframe a second and mono AAC. A script checked the window pixels about every 22 ms. Gallery time starts at launch. Timeline time starts at the click and ends when all pictures are visible. CPU time includes exited decoder processes, measured 320 ms after the grid filled and before opening the editor. Resident memory covers only the gallery process and includes shared pages.
+
+First visits took about as long as 0.5.1. A cached restart used 4.1 MiB more resident memory, including 592 KiB more anonymous memory. The initial visit made eight poster requests, 12 timeline requests and one waveform request. The next launch made zero of each. Playback still opened the original MP4. The synthetic previews occupied about 175 kB in total. Actual game footage can compress very differently.
+
+Five round trips through Favorites caused zero extra decodes. Opening a replay after three seeks still took only 12 in total. Renaming reused all three previews. Replacing the video rebuilt all three. Corrupting a card rebuilt only that card. In a separate test the gallery cleared 11,059 previews despite the recorder connection closing during cleanup. It preserved an unrelated file in the cache directory.
+
+### Isolated CPU and memory measurements
+
+| Optimized Linux test | 0.5.1 | 0.5.2 branch |
+| --- | ---: | ---: |
+| Recording writer at 12 Mbps, peak RSS | 20,816 KiB | 17,664 KiB |
+| Recording writer at 60 Mbps, peak RSS | 94,304 KiB | 65,120 KiB |
+| Reading a long MP4 timing table, peak RSS | 34,932 KiB | 2,172 KiB |
+| Reading that timing table, CPU time | 49.51 ms | 21.46 ms |
+| Waveform for one stereo track | 15.01 ms | 1.33 ms |
+| Waveform for three stereo tracks | 21.81 ms | 14.50 ms |
+
+The writer test fed 900 synthetic video packets at 50 fps with a keyframe every second, then finalized the file. Seven alternating runs per build gave median CPU times of 131 and 113 ms at 12 Mbps, and 539 and 409 ms at 60 Mbps. Peak RSS includes the test harness. Actual game capture and encoding were outside this test.
+
+The timing parser processed 2,097,152 alternating sample durations of 799 and 801 ticks at 48 kHz, roughly 9.7 hours at 60 fps. Results are medians of seven runs. Waveform measurements include unpacking 30 seconds of 48 kHz stereo PCM in 1,024-frame blocks and computing 4,096 peaks. The one-track test used 15 runs and the three-track test used nine. They exclude media decoding and drawing.
+
+### Windows checks still needed
+
+[Desktop duplication](../crates/video/src/win/monitor.rs) checks the [output identity and coordinates](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_output_desc) again before handing off a queued frame. After submitting a GPU copy, it [polls the query without flushing again](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_async_getdata_flag). We still need [tests on a Windows PC](testing.md#preview-cache) for WinRT preview latency, game frame times, GPU utilization, video memory and switching monitors. Wine can run the cache and scheduling tests. It cannot establish driver performance.
+
 ## Preview 9 gallery memory
 
 With eight clips and one favorite, Preview 8 decoded **43 thumbnails** across five round trips between Favorites and all clips. That was eight initial reads plus seven on each return. Preview 9 decoded **eight in total**, including in a longer 1,000-round-trip run. We counted thumbnail requests at the FFmpeg process boundary on the same Linux desktop with a 1400 × 812 gallery. The first and last screenshots of each filter matched byte for byte.
