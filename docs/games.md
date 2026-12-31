@@ -1,8 +1,8 @@
 # Known games
 
-Reclip includes [344 entries](../crates/core/src/games.rs) with 309 distinct display labels. Reclip keeps this list locally. It does not send your running processes or window titles to a game database.
+Reclip includes [346 entries](../crates/core/src/games.rs) with 310 distinct display labels. Reclip keeps this list locally. It does not send your running processes or window titles to a game database.
 
-If your old list contains exactly the 34 original entries, the upgrade expands it. A list that still matches the 279 entries of 0.4.0 also gets the newer ones. An edited or empty list stays as you left it. **Settings → Known games → Add missing games** adds absent defaults, including any you previously removed, and keeps your custom entries.
+If your old list contains exactly the 34 original entries, the upgrade expands it. A list that still matches the 279 entries of 0.4.0 or the 344 of 0.5.0 also gets the newer ones. An edited or empty list stays as you left it. **Settings → Known games → Add missing games** adds absent defaults, including any you previously removed, and keeps your custom entries.
 
 Both `ReadyOrNot-Win64-Shipping.exe` and `ReadyOrNotSteam-Win64-Shipping.exe` now map to **Ready or Not**. If you already saved a Preview 7 or 8 list, use **Add missing games** to include the Steam variant or add its executable on its own. Older clips named after either file show **Ready or Not** in the gallery. The files keep their names.
 
@@ -10,13 +10,19 @@ Both `ReadyOrNot-Win64-Shipping.exe` and `ReadyOrNotSteam-Win64-Shipping.exe` no
 
 1. Start the game and get past its launcher. In **Settings → Open windows**, find the window that shows gameplay.
 2. Use **Record** for this session. Press **F8** after a few seconds and check the saved clip.
-3. If its executable name belongs to that game alone, use **+** to remember it. You can also type the filename or choose **Browse** under **Known games**.
+3. Use **+** to remember it. Reclip suggests the window title as the name for its clips, and you can change it before you add the game. You can also type the filename or choose **Browse** under **Known games**.
+
+## Name a game
+
+Many games run as something like `Postal4-Win64-Shipping.exe`. If a game isn't in the built-in list, click the pencil beside it under **Known games** to choose the name for its new clips. An empty name goes back to the filename. Clips you already saved keep theirs. Built-in games keep their names.
+
+Reclip can't tell two games apart if both run as `Game.exe`, so both would get the same name. Add the second one with its window title, such as `Game.exe|Second Game*`, and name that entry.
 
 ## Names that change
 
 Some games put a build number in the filename. FiveM runs as `FiveM_b3258_GTAProcess.exe` one month and with another number the next. In **Known games**, `*` stands for any text, including none. The built-in `FiveM_*GTAProcess.exe` covers every build and leaves out FiveM's launcher and helper programs. RedM works the same way with `RedM_*GTAProcess.exe`.
 
-Add your own the same way, such as `Game_*.exe`. Keep the part that never changes as long as you can. A pattern needs at least three letters or digits besides the `*`, so `*.exe` can't record every program on your PC. Clips from your own patterns are named after the file that was running.
+Add your own the same way, such as `Game_*.exe`. Keep the part that never changes as long as you can. A pattern needs at least three letters or digits besides the `*`, so `*.exe` can't record every program on your PC. Clips from your own patterns are named after the file that was running, unless you [name the game](#name-a-game).
 
 Upgrading replaces a saved `FiveM_GTAProcess.exe` with the pattern. If you removed FiveM, it stays removed. RedM isn't added to a saved list on its own. **Add missing games** adds it.
 
@@ -34,7 +40,7 @@ Minecraft Java Edition runs in `javaw.exe`, like many other Java apps. An entry 
 | Wuthering Waves | `Client-Win64-Shipping.exe` with its title |
 | ARK Survival Evolved | `ShooterGame.exe` with its title |
 
-These clips use the game's name. The window title never becomes part of a filename. A recording continues if the title changes while you play. A modpack that starts with its own title needs an entry such as `javaw.exe|My Pack*`, or **Record**. Java's own desktop windows, such as the Minecraft server, don't match by title.
+These clips use the game's name. For another game in one of these programs, **+** under **Open windows** adds the title too, so the others keep their names. A window title never becomes part of a filename unless you add it as the game's name. A recording continues if the title changes while you play. A modpack that starts with its own title needs an entry such as `javaw.exe|My Pack*`, or **Record**. Java's own desktop windows, such as the Minecraft server, don't match by title.
 
 Mod loaders such as BepInEx and SMAPI can open a text console that belongs to the game's process. Automatic detection ignores consoles. You can still pick one with **Record**.
 

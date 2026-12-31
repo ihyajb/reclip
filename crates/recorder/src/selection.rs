@@ -23,8 +23,8 @@ pub fn same(a: &GameWindow, b: &GameWindow) -> bool {
     (a.hwnd, a.pid) == (b.hwnd, b.pid) && a.exe.eq_ignore_ascii_case(&b.exe)
 }
 
-pub fn label(window: &GameWindow) -> String {
-    reclip_core::window_label(&window.exe, &window.title).to_owned()
+pub fn label(window: &GameWindow, settings: &Settings) -> String {
+    reclip_core::window_label(&settings.game_names, &window.exe, &window.title).to_owned()
 }
 
 impl Desktop {
@@ -90,7 +90,10 @@ mod tests {
         };
         let settings = Settings::default();
         let chosen = desktop.choose(&settings, false, None, None).unwrap();
-        assert_eq!((chosen.hwnd, label(chosen).as_str()), (2, "FiveM"));
+        assert_eq!(
+            (chosen.hwnd, label(chosen, &settings).as_str()),
+            (2, "FiveM")
+        );
     }
 
     #[test]
@@ -134,7 +137,10 @@ mod tests {
         let game = titled(3, "Minecraft 1.21.4");
         desktop.windows.push(game.clone());
         let chosen = desktop.choose(&settings, false, None, None).unwrap();
-        assert_eq!((chosen, label(chosen).as_str()), (&game, "Minecraft"));
+        assert_eq!(
+            (chosen, label(chosen, &settings).as_str()),
+            (&game, "Minecraft")
+        );
         desktop.windows[2].title = "My modpack".into();
         let chosen = desktop.choose(&settings, false, None, Some(&game));
         assert_eq!(chosen.map(|w| w.hwnd), Some(3));
@@ -159,8 +165,14 @@ mod tests {
 
     #[test]
     fn filenames_use_stable_game_names_and_never_private_window_titles() {
-        assert_eq!(label(&window(1, "Cs2.Exe")), "Counter-Strike 2");
-        assert_eq!(label(&window(1, "New game.EXE")), "New game");
+        let mut settings = Settings::default();
+        assert_eq!(label(&window(1, "Cs2.Exe"), &settings), "Counter-Strike 2");
+        let game = window(1, "New game.EXE");
+        assert_eq!(label(&game, &settings), "New game");
+        // Only a name the user added replaces the filename.
+        let names = &mut settings.game_names;
+        names.insert("new game.exe".into(), "Newer Game".into());
+        assert_eq!(label(&game, &settings), "Newer Game");
     }
 
     #[test]

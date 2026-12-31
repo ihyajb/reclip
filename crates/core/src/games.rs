@@ -1,4 +1,5 @@
 //! Local Windows game catalog. For selection criteria and sources, see docs/games.md.
+use std::collections::BTreeMap;
 
 /// Process image filenames sorted by ASCII case-insensitive name. `*` stands
 /// for any text. A running game can have several images depending on the store
@@ -291,6 +292,8 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("RocketLeague.exe", "Rocket League"),
     ("RuneLite.exe", "Old School RuneScape"),
     ("RuneScape.exe", "RuneScape"),
+    ("RuntimeClient-Win64-Shipping.exe", "Rematch"),
+    ("RuntimeClient-WinGDK-Shipping.exe", "Rematch"),
     ("RustClient.exe", "Rust"),
     ("SandFall-Win64-Shipping.exe", "Clair Obscur Expedition 33"),
     ("SandFall-WinGDK-Shipping.exe", "Clair Obscur Expedition 33"),
@@ -422,7 +425,17 @@ pub fn upgrade_default_games(games: &mut Vec<String>) -> bool {
     true
 }
 
-/// Added after 0.4.0. Anyone who still has the exact list from before gets them.
+/// What each version of the list added. Anyone who still has the exact list
+/// from before gets the newer entries.
+const ADDED: [(u8, &[&str]); 2] = [(3, ADDED_IN_3), (4, ADDED_IN_4)];
+
+/// After 0.5.0.
+const ADDED_IN_4: &[&str] = &[
+    "RuntimeClient-Win64-Shipping.exe",
+    "RuntimeClient-WinGDK-Shipping.exe",
+];
+
+/// After 0.4.0.
 const ADDED_IN_3: &[&str] = &[
     "AbioticFactor-Win64-Shipping.exe",
     "aces.exe",
@@ -492,13 +505,22 @@ const ADDED_IN_3: &[&str] = &[
 ];
 
 /// Bring a list nobody edited up to date. Leave every other list alone.
-pub fn add_new_defaults(games: &mut Vec<String>) -> bool {
-    let mut before = DEFAULT_GAMES
+/// `version` is the one that saved it.
+pub fn add_new_defaults(games: &mut Vec<String>, version: u8) -> bool {
+    let newer = |entry: &str| {
+        ADDED
+            .iter()
+            .any(|(added, list)| *added > version && list.contains(&entry))
+    };
+    let before: Vec<_> = DEFAULT_GAMES
         .iter()
         .map(|(entry, _)| *entry)
-        .filter(|entry| !ADDED_IN_3.contains(entry));
-    if games.len() != DEFAULT_GAMES.len() - ADDED_IN_3.len()
-        || !before.all(|old| games.iter().any(|game| game.eq_ignore_ascii_case(old)))
+        .filter(|entry| !newer(entry))
+        .collect();
+    if games.len() != before.len()
+        || !before
+            .iter()
+            .all(|old| games.iter().any(|game| game.eq_ignore_ascii_case(old)))
     {
         return false;
     }
@@ -607,16 +629,47 @@ pub fn window_lookup(games: &[String]) -> impl Fn(&str, &str) -> bool + '_ {
     }
 }
 
-/// Name a window's game. The title only picks a built-in name and is never
-/// part of the result.
-pub fn window_label<'a>(exe: &'a str, title: &str) -> &'a str {
-    DEFAULT_GAMES
+/// Names the user gave to entries of the game list that have no built-in one.
+pub type GameNames = BTreeMap<String, String>;
+
+/// Name a window's game. The title only picks a name and is never part of the
+/// result, unless the user added it as the game's name.
+///
+/// Several games can share a program. An entry with a title is the most
+/// specific, and a name for the whole program never replaces a built-in one.
+pub fn window_label<'a>(names: &'a GameNames, exe: &'a str, title: &str) -> &'a str {
+    let with_title = |entry: &str| {
+        titled(entry).is_some_and(|(program, name)| matches(program, exe) && matches(name, title))
+    };
+    let given = |found: &dyn Fn(&str) -> bool| {
+        let mut names = names.iter();
+        names.find_map(|(entry, name)| found(entry).then_some(name.as_str()))
+    };
+    let built_in = || DEFAULT_GAMES.iter().find(|(entry, _)| with_title(entry));
+    given(&with_title)
+        .or_else(|| built_in().map(|(_, label)| *label))
+        .or_else(|| catalog_label(exe))
+        .or_else(|| given(&|entry| entry.eq_ignore_ascii_case(exe)))
+        .or_else(|| given(&|entry| titled(entry).is_none() && matches(entry, exe)))
+        .unwrap_or_else(|| game_label(exe))
+}
+
+/// The entry that remembers this window's game. Programs that are known to run
+/// several games also need the title, or all of them would count as this one.
+pub fn window_entry(exe: &str, title: &str) -> String {
+    let shared = DEFAULT_GAMES
         .iter()
-        .find(|(entry, _)| {
-            titled(entry)
-                .is_some_and(|(program, name)| matches(program, exe) && matches(name, title))
-        })
-        .map_or_else(|| game_label(exe), |(_, label)| label)
+        .any(|(entry, _)| titled(entry).is_some_and(|(program, _)| matches(program, exe)));
+    let title: String = title
+        .chars()
+        .map(|c| if c.is_control() || c == '|' { '*' } else { c })
+        .take(120)
+        .collect();
+    if shared && title.chars().filter(|c| c.is_alphanumeric()).count() >= 3 {
+        format!("{exe}|{}*", title.trim().trim_end_matches('*'))
+    } else {
+        exe.to_owned()
+    }
 }
 
 /// Show the same title in game detection, live status and clip filenames.
@@ -628,6 +681,23 @@ pub fn game_label(exe: &str) -> &str {
         Some((name, extension)) if extension.eq_ignore_ascii_case("exe") => name,
         _ => exe,
     }
+}
+
+/// Built-in games keep their name. Clips and filters rely on it.
+pub fn can_name(entry: &str) -> bool {
+    catalog_label(entry).is_none()
+}
+
+/// The part of a window title or typed name that a clip's filename can hold.
+pub fn clean_name(text: &str) -> String {
+    let allowed: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|c| !"<>:\"/\\|?*".contains(*c))
+        .collect();
+    let words = allowed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = words.trim_matches([' ', '.']).chars().take(64).collect();
+    short.trim_end_matches([' ', '.']).to_owned()
 }
 
 fn catalog_label(exe: &str) -> Option<&'static str> {
@@ -754,6 +824,7 @@ mod tests {
 
     #[test]
     fn shared_programs_need_the_games_window_title() {
+        let names = GameNames::new();
         let mut games = crate::Settings::default().games;
         for _ in 0..2 {
             for (exe, title, label) in [
@@ -772,7 +843,7 @@ mod tests {
             ] {
                 assert!(program_lookup(&games)(exe), "{exe}");
                 assert!(window_lookup(&games)(exe, title), "{exe} {title}");
-                assert_eq!(window_label(exe, title), label);
+                assert_eq!(window_label(&names, exe, title), label);
             }
             for (exe, title) in [
                 ("javaw.exe", "IntelliJ IDEA"),
@@ -782,7 +853,7 @@ mod tests {
                 ("chrome.exe", "Minecraft 1.21.4"),
             ] {
                 assert!(!window_lookup(&games)(exe, title), "{exe} {title}");
-                assert_eq!(window_label(exe, title), game_label(exe));
+                assert_eq!(window_label(&names, exe, title), game_label(exe));
             }
             assert!(!program_lookup(&games)("chrome.exe"));
             assert!(!game_lookup(&games)("javaw.exe"));
@@ -806,23 +877,25 @@ mod tests {
 
     #[test]
     fn new_defaults_reach_only_an_unedited_list() {
-        for entry in ADDED_IN_3 {
-            assert!(DEFAULT_GAMES.iter().any(|(exe, _)| exe == entry), "{entry}");
-        }
         let mut old = default_games();
-        old.retain(|game| !ADDED_IN_3.contains(&game.as_str()));
-        old.reverse();
-        let mut upgraded = old.clone();
-        assert!(add_new_defaults(&mut upgraded));
-        assert_eq!(upgraded, default_games());
-        assert!(!add_new_defaults(&mut upgraded));
+        for (version, list) in ADDED.into_iter().rev() {
+            for entry in list {
+                assert!(DEFAULT_GAMES.iter().any(|(exe, _)| exe == entry), "{entry}");
+            }
+            old.retain(|game| !list.contains(&game.as_str()));
+            old.reverse();
+            let mut upgraded = old.clone();
+            assert!(add_new_defaults(&mut upgraded, version - 1));
+            assert_eq!(upgraded, default_games());
+            assert!(!add_new_defaults(&mut upgraded, version - 1));
+        }
         let mut added = old.clone();
         added.push("Custom.exe".into());
         let mut swapped = old.clone();
         swapped[0] = "Custom.exe".into();
         for mut edited in [Vec::new(), old[1..].to_vec(), added, swapped] {
             let before = edited.clone();
-            assert!(!add_new_defaults(&mut edited));
+            assert!(!add_new_defaults(&mut edited, 2));
             assert_eq!(edited, before);
         }
     }
@@ -837,6 +910,65 @@ mod tests {
         for name in ["Discord", "Ready or Not", "Terraria", ""] {
             assert_eq!(known_label(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn given_names_follow_the_most_specific_entry() {
+        let names: GameNames = [
+            ("Studio*.exe", "Any studio game"),
+            ("StudioTwo.exe", "Second"),
+            ("javaw.exe|My Pack*", "My Pack"),
+        ]
+        .map(|(entry, name)| (entry.into(), name.into()))
+        .into();
+        for (exe, title, label) in [
+            ("StudioOne.exe", "Private title", "Any studio game"),
+            ("studiotwo.EXE", "Private title", "Second"),
+            ("javaw.exe", "My Pack 1.2", "My Pack"),
+            ("javaw.exe", "Minecraft 1.21", "Minecraft"),
+            ("javaw.exe", "Private title", "javaw"),
+            ("Other.exe", "Private title", "Other"),
+        ] {
+            assert_eq!(window_label(&names, exe, title), label, "{exe} {title}");
+        }
+        // One program can run many games. Naming it leaves the others alone.
+        let mut names = GameNames::new();
+        names.insert("hl2.exe".into(), "Any mod".into());
+        let entry = window_entry("hl2.exe", "Garry's Mod | x64");
+        assert_eq!(entry, "hl2.exe|Garry's Mod * x64*");
+        assert!(window_lookup(std::slice::from_ref(&entry))(
+            "hl2.exe",
+            "Garry's Mod | x64"
+        ));
+        names.insert(entry, "Garry's Mod".into());
+        for (title, label) in [
+            ("Garry's Mod | x64", "Garry's Mod"),
+            ("HALF-LIFE 2 - Direct3D 9", "Half-Life 2"),
+            ("Portal", "Portal"),
+            ("Black Mesa", "Any mod"),
+        ] {
+            assert_eq!(window_label(&names, "hl2.exe", title), label);
+        }
+        assert_eq!(window_entry("Mine.exe", "Level 1"), "Mine.exe");
+        assert_eq!(window_entry("hl2.exe", "?"), "hl2.exe");
+        assert!(can_name("StudioTwo.exe") && can_name("javaw.exe|My Pack*"));
+        assert!(!can_name("CS2.exe") && !can_name("java*.exe|Minecraft*"));
+    }
+
+    #[test]
+    fn a_window_title_becomes_a_name_that_fits_a_filename() {
+        for (title, name) in [
+            ("Rematch  ", "Rematch"),
+            ("Half-Life: Alyx", "Half-Life Alyx"),
+            ("S.T.A.L.K.E.R. 2", "S.T.A.L.K.E.R. 2"),
+            ("Game\t|\u{7} v1.0 <beta>.", "Game v1.0 beta"),
+            ("ポケモン", "ポケモン"),
+            (" . ? ", ""),
+        ] {
+            assert_eq!(clean_name(title), name, "{title}");
+        }
+        let long = clean_name(&format!("{} tail", "é".repeat(63)));
+        assert_eq!(long, "é".repeat(63));
     }
 
     #[test]

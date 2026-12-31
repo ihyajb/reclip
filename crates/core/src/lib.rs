@@ -37,6 +37,8 @@ pub struct Settings {
     pub buffer_seconds: u32,
     pub auto: bool,
     pub games: Vec<String>,
+    /// What the user calls games without a built-in name, by their entry above.
+    pub game_names: GameNames,
     pub quality: Quality,
     /// Used when the quality is Custom, and remembered otherwise.
     pub custom_quality: CustomQuality,
@@ -151,6 +153,7 @@ impl Default for Settings {
                 .iter()
                 .map(|(name, _)| (*name).to_owned())
                 .collect(),
+            game_names: GameNames::new(),
             quality: Quality::Balanced,
             custom_quality: CustomQuality::default(),
             audio: Audio::Game,
@@ -173,8 +176,9 @@ impl Default for Settings {
 
 mod games;
 pub use games::{
-    DEFAULT_GAMES, add_new_defaults, game_label, game_lookup, known_label, program_lookup,
-    replace_fivem_entry, upgrade_default_games, window_label, window_lookup,
+    DEFAULT_GAMES, GameNames, add_new_defaults, can_name, clean_name, game_label, game_lookup,
+    known_label, program_lookup, replace_fivem_entry, upgrade_default_games, window_entry,
+    window_label, window_lookup,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +459,12 @@ pub enum Command {
     },
     StorageChanged,
     AddGame(String),
+    /// Name a game, and add it if it is missing. Without a name, clips use the
+    /// program's filename.
+    NameGame {
+        entry: String,
+        name: String,
+    },
     RemoveGame(String),
     /// Send a live list of open windows only while the picker is visible.
     WatchWindows(bool),

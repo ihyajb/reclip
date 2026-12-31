@@ -55,6 +55,15 @@ struct Hold {
 /// How often to look for chosen apps that started or closed during a game.
 const APP_SCAN: Duration = Duration::from_secs(4);
 
+fn add_game(games: &mut Vec<String>, exe: &str) -> Result<()> {
+    if !games.iter().any(|s| s.eq_ignore_ascii_case(exe)) {
+        ensure!(games.len() < MAX_GAMES, "The game list is full");
+        games.push(exe.to_owned());
+        games.sort_by_cached_key(|s| s.to_ascii_lowercase());
+    }
+    Ok(())
+}
+
 fn add_missing_games(games: &mut Vec<String>) -> Result<()> {
     let missing: Vec<_> = {
         let contains = reclip_core::game_lookup(games);
@@ -838,6 +847,7 @@ impl Controller {
                     self.remember_icon();
                 }
                 self.state.state = state;
+                self.relabel();
                 self.sync_microphone();
                 self.sync_apps();
             }
@@ -1011,7 +1021,7 @@ impl Controller {
         let recorder = Recorder::start(
             recording::Plan {
                 folder: settings.folder.clone(),
-                game: selection::label(&session.window),
+                game: selection::label(&session.window, settings),
                 when: Local::now(),
                 mix: settings.mix,
                 apps: settings.apps.clone(),
@@ -1132,12 +1142,22 @@ impl Controller {
         Ok(())
     }
 
+    /// A game can get a new name while it runs.
+    fn relabel(&mut self) {
+        if let (Some(session), State::Starting { game } | State::Recording { game, .. }) =
+            (&self.session, &mut self.state.state)
+        {
+            *game = selection::label(&session.window, &self.state.settings);
+        }
+    }
+
     /// Keep a copy of the game's icon for the gallery, away from this thread.
     fn remember_icon(&self) {
         let (Some(session), Some(folder)) = (&self.session, self.config_path.parent()) else {
             return;
         };
-        let (hwnd, game) = (session.window.hwnd, selection::label(&session.window));
+        let hwnd = session.window.hwnd;
+        let game = selection::label(&session.window, &self.state.settings);
         let folder = folder.join("icons");
         let _ = thread::Builder::new()
             .name("game-icon".into())
@@ -1190,7 +1210,7 @@ impl Controller {
             source: (window.hwnd, window.pid),
             mix: self.state.settings.mix,
             folder: self.state.settings.folder.clone(),
-            game: selection::label(window),
+            game: selection::label(window, &self.state.settings),
             when: Local::now(),
         };
         self.writer
@@ -1560,18 +1580,18 @@ impl Controller {
                 self.state.saved = None;
                 self.settings_issue = None;
             }
-            Command::AddGame(input) => {
-                let exe = config::game(&input)?;
-                if !settings.games.iter().any(|s| s.eq_ignore_ascii_case(&exe)) {
-                    ensure!(settings.games.len() < MAX_GAMES, "The game list is full");
-                    settings.games.push(exe);
-                    settings
-                        .games
-                        .sort_by_cached_key(|s| s.to_ascii_lowercase());
-                }
+            Command::AddGame(input) => add_game(&mut settings.games, &config::game(&input)?)?,
+            Command::NameGame { entry, name } => {
+                let exe = config::game(&entry)?;
+                add_game(&mut settings.games, &exe)?;
+                config::name_game(settings, &exe, &name);
             }
             Command::AddMissingGames => add_missing_games(&mut settings.games)?,
-            Command::RemoveGame(exe) => settings.games.retain(|s| !s.eq_ignore_ascii_case(&exe)),
+            Command::RemoveGame(exe) => {
+                settings.games.retain(|s| !s.eq_ignore_ascii_case(&exe));
+                let names = &mut settings.game_names;
+                names.retain(|entry, _| !entry.eq_ignore_ascii_case(&exe));
+            }
             Command::WatchWindows(enabled) => {
                 self.watch_windows = enabled && self.gallery.is_some();
                 if !self.watch_windows {
@@ -1648,6 +1668,13 @@ impl Controller {
         }
         if old.apps != self.state.settings.apps {
             self.sync_apps();
+        }
+        if old.game_names != self.state.settings.game_names {
+            self.relabel();
+            // The gallery looks for the icon under the new name.
+            if matches!(self.state.state, State::Recording { .. }) {
+                self.remember_icon();
+            }
         }
         Ok(())
     }
@@ -1786,7 +1813,7 @@ impl Controller {
             self.stop_session();
             self.retry = None;
             self.state.state = State::Suspended {
-                game: selection::label(window),
+                game: selection::label(window, &self.state.settings),
             };
             return;
         }
@@ -1817,7 +1844,7 @@ impl Controller {
         self.retry = None;
         self.audio.stop_test(&mut self.state);
         self.state.state = State::Starting {
-            game: selection::label(&window),
+            game: selection::label(&window, &self.state.settings),
         };
         if self.stopping.is_some() {
             return;
@@ -2114,7 +2141,7 @@ mod tests {
         let freeze = temp.path().join("freeze");
         let (child, window) = target(&freeze, 60, None);
         let hwnd = window.hwnd;
-        let game = selection::label(&window);
+        let game = selection::label(&window, &Settings::default());
         let (mut app, rx, jobs) = live(temp.path(), window);
         let wait = |app: &mut Controller, what: &str, ready: &dyn Fn(&Snapshot) -> bool| {
             wait_for(app, &rx, 15, what, ready);

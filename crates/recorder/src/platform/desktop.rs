@@ -320,7 +320,7 @@ mod tests {
         desktop.foreground = console;
         let chosen = desktop.choose(&settings, false, None, None).unwrap();
         assert_eq!(chosen.title, "Minecraft 1.0 Reclip test");
-        assert_eq!(crate::selection::label(chosen), "Minecraft");
+        assert_eq!(crate::selection::label(chosen, &settings), "Minecraft");
     }
 
     #[test]

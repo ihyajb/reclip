@@ -80,7 +80,7 @@ impl Session {
             hwnd: window.hwnd,
             pid: window.pid,
         };
-        let game = selection::label(&window);
+        let game = selection::label(&window, settings);
         let video_settings = settings.video();
         let (max_height, fps, bitrate) = video_settings;
         let profile = EncoderSettings {

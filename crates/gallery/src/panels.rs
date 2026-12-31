@@ -4,6 +4,7 @@ use gpui::{
 };
 use reclip_core::{
     Audio, Command, CustomQuality, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Quality, State,
+    can_name, clean_name, window_entry,
 };
 
 use crate::{
@@ -820,7 +821,7 @@ impl Gallery {
                     cx.processor(|app, range: std::ops::Range<usize>, _, cx| {
                         app.snapshot.settings.games[range]
                             .iter()
-                            .map(|game| game_row(game, cx))
+                            .map(|game| app.game_row(game, cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -828,6 +829,58 @@ impl Gallery {
                 .with_decoration(Scrollbar::new(&self.games_scroll, cx))
                 .flex_1()
                 .w_full(),
+            )
+    }
+
+    fn game_row(&self, exe: &str, cx: &mut Context<Self>) -> Div {
+        let naming = Named::Entry(exe.to_owned());
+        if self.naming.as_ref().is_some_and(|n| n.row == naming) {
+            return self.name_editor(42., cx).border_b_1();
+        }
+        let game = exe.to_owned();
+        let shown = game.replace('|', "  ·  ");
+        let given = self.snapshot.settings.game_names.get(exe);
+        let name = given.map_or_else(|| reclip_core::game_label(exe), String::as_str);
+        let (name, entry) = (name.to_owned(), game.clone());
+        row()
+            .w_full()
+            .h(px(42.))
+            .pr(px(10.))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .gap(px(11.))
+            .child(div().flex_1().min_w(px(0.)).truncate().child(name.clone()))
+            .child(
+                figures(shown.clone())
+                    .text_color(rgb(MUTED))
+                    .max_w(px(276.))
+                    .truncate()
+                    .id((ElementId::from("exe-name"), game.clone()))
+                    .tooltip(hint(shown)),
+            )
+            .when(can_name(exe), |r| {
+                r.child(
+                    small(
+                        (ElementId::from("name"), game.clone()),
+                        "Change the name for new clips",
+                        Icon::Pencil,
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.ask_name(naming.clone(), &entry, &name, window, cx)
+                    })),
+                )
+            })
+            .child(
+                small(
+                    (ElementId::from("remove"), game.clone()),
+                    format!("Remove {game}"),
+                    Icon::Close,
+                )
+                .on_click(
+                    cx.listener(move |app, _, _, cx| {
+                        app.send(Command::RemoveGame(game.clone()), cx)
+                    }),
+                ),
             )
     }
 
@@ -850,7 +903,7 @@ impl Gallery {
                             .gap(px(3.))
                             .child(title("Record a window"))
                             .child(muted(
-                                "Recording starts a new buffer. Use + to remember a game.",
+                                "Recording starts a new buffer. Use + to remember a game and name its clips.",
                             )),
                     )
                     .child(
@@ -888,7 +941,12 @@ impl Gallery {
     fn window_row(&self, target: &GameWindow, cx: &mut Context<Self>) -> Div {
         let known =
             reclip_core::window_lookup(&self.snapshot.settings.games)(&target.exe, &target.title);
-        let name = target.exe.clone();
+        let naming = Named::Window(target.hwnd, target.pid);
+        if self.naming.as_ref().is_some_and(|n| n.row == naming) {
+            return self.name_editor(64., cx).border_t_1();
+        }
+        let entry = window_entry(&target.exe, &target.title);
+        let suggestion = target.title.clone();
         let selected = target.clone();
         row()
             .gap(px(10.))
@@ -916,8 +974,12 @@ impl Gallery {
                         "Add to known games",
                         Icon::Add,
                     )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.send(Command::AddGame(name.clone()), cx)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if can_name(&entry) {
+                            app.ask_name(naming.clone(), &entry, &suggestion, window, cx);
+                        } else {
+                            app.send(Command::AddGame(entry.clone()), cx);
+                        }
                     })),
                 )
             })
@@ -933,6 +995,96 @@ impl Gallery {
                     app.send(Command::Record(selected.clone()), cx);
                     app.change_panel(None, window, cx);
                 })),
+            )
+    }
+
+    pub(super) fn name_field(window: &mut Window, cx: &mut Context<Self>) -> Entity<TextInput> {
+        let input = cx.new(|cx| TextInput::new("Name for its clips", cx));
+        cx.subscribe_in(&input, window, |app, _, event, w, cx| match event {
+            InputEvent::Changed => cx.notify(),
+            InputEvent::Cancel => app.finish_name(false, w, cx),
+            InputEvent::Submit => app.finish_name(true, w, cx),
+        })
+        .detach();
+        input
+    }
+
+    fn ask_name(
+        &mut self,
+        row: Named,
+        entry: &str,
+        suggestion: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.naming = Some(Naming {
+            row,
+            entry: entry.to_owned(),
+        });
+        self.name_input.update(cx, |input, cx| {
+            input.set_text(clean_name(suggestion), cx);
+            input.focus(true, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn finish_name(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Naming { entry, .. }) = self.naming.take() else {
+            return;
+        };
+        if keep {
+            let name = self.name_input.read(cx).text().to_owned();
+            self.send(Command::NameGame { entry, name }, cx);
+        }
+        window.focus(&self.panel_focus, cx);
+        cx.notify();
+    }
+
+    /// Takes the place of the row whose game gets a name.
+    fn name_editor(&self, height: f32, cx: &mut Context<Self>) -> Div {
+        let Some(Naming { row: target, entry }) = &self.naming else {
+            return div();
+        };
+        let label = match target {
+            Named::Window(..) => "Add",
+            Named::Entry(_) => "Save",
+        };
+        row()
+            .gap(px(9.))
+            .h(px(height))
+            .w_full()
+            .pr(px(10.))
+            .flex_shrink_0()
+            .border_color(rgb(BORDER))
+            .child(
+                row()
+                    .id("name-game")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(rgb(GUIDES))
+                    .bg(rgb(WELL))
+                    .gap(px(11.))
+                    .child(self.name_input.clone())
+                    .child(
+                        figures(entry.replace('|', "  ·  "))
+                            .text_color(rgb(MUTED))
+                            .max_w(px(276.))
+                            .truncate(),
+                    ),
+            )
+            .child(
+                action("cancel-name", "Cancel", false)
+                    .child("Cancel")
+                    .on_click(cx.listener(|app, _, w, cx| app.finish_name(false, w, cx))),
+            )
+            .child(
+                action("confirm-name", label, true)
+                    .child(label)
+                    .on_click(cx.listener(|app, _, w, cx| app.finish_name(true, w, cx))),
             )
     }
 
@@ -1043,6 +1195,18 @@ impl Gallery {
     }
 }
 
+/// The row of a game that is getting a name.
+#[derive(Clone, PartialEq, Eq)]
+enum Named {
+    Window(u64, u32),
+    Entry(String),
+}
+
+pub(super) struct Naming {
+    row: Named,
+    entry: String,
+}
+
 /// What a file dialog is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pick {
@@ -1063,43 +1227,6 @@ fn with_extension(name: &str) -> Option<String> {
     } else {
         Some(format!("{name}.exe"))
     }
-}
-
-fn game_row(exe: &str, cx: &mut Context<Gallery>) -> Div {
-    let game = exe.to_owned();
-    let shown = game.replace('|', "  ·  ");
-    row()
-        .w_full()
-        .h(px(42.))
-        .pr(px(10.))
-        .border_b_1()
-        .border_color(rgb(BORDER))
-        .gap(px(11.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .truncate()
-                .child(reclip_core::game_label(exe).to_owned()),
-        )
-        .child(
-            figures(shown.clone())
-                .text_color(rgb(MUTED))
-                .max_w(px(276.))
-                .truncate()
-                .id((ElementId::from("exe-name"), game.clone()))
-                .tooltip(hint(shown)),
-        )
-        .child(
-            small(
-                (ElementId::from("remove"), game.clone()),
-                format!("Remove {game}"),
-                Icon::Close,
-            )
-            .on_click(
-                cx.listener(move |app, _, _, cx| app.send(Command::RemoveGame(game.clone()), cx)),
-            ),
-        )
 }
 
 // Windows can reorder while the user holds the mouse button. GPUI must

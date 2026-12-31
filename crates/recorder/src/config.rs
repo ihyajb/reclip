@@ -6,7 +6,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use directories::BaseDirs;
 use reclip_core::{
-    AppSound, MAX_APPS, MAX_SECONDS, MIN_SECONDS, Settings, Shortcut, valid_shortcuts,
+    AppSound, MAX_APPS, MAX_SECONDS, MIN_SECONDS, Settings, Shortcut, can_name, clean_name,
+    valid_shortcuts,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,7 @@ pub struct Preferences {
 }
 
 /// Raise this when a saved game list needs a one-time change.
-pub const CATALOG_VERSION: u8 = 3;
+pub const CATALOG_VERSION: u8 = 4;
 
 /// Versions before 0.2 stored one save key, or Off.
 #[derive(Deserialize)]
@@ -98,10 +99,14 @@ pub fn load(path: &Path) -> Result<Preferences> {
     }
     if config.catalog_version < CATALOG_VERSION {
         reclip_core::replace_fivem_entry(&mut games);
-        reclip_core::add_new_defaults(&mut games);
+        reclip_core::add_new_defaults(&mut games, config.catalog_version);
         config.catalog_version = CATALOG_VERSION;
     }
+    let names = std::mem::take(&mut settings.game_names);
     settings.games = games;
+    for (entry, name) in names {
+        name_game(settings, &entry, &name);
+    }
     Ok(config)
 }
 
@@ -165,6 +170,20 @@ pub fn sound_app(input: &str) -> Result<String> {
         "{name} starts other programs, so it can't be recorded on its own"
     );
     Ok(name)
+}
+
+/// Name a listed game. Built-in games keep the name they have.
+pub fn name_game(settings: &mut Settings, entry: &str, name: &str) {
+    let same = |game: &&String| game.eq_ignore_ascii_case(entry);
+    let Some(entry) = settings.games.iter().find(same).cloned() else {
+        return;
+    };
+    let name = clean_name(name);
+    if name.is_empty() || !can_name(&entry) {
+        settings.game_names.remove(&entry);
+    } else {
+        settings.game_names.insert(entry, name);
+    }
 }
 
 /// A program, or a program and window title such as `java*.exe|Minecraft*`.
@@ -287,6 +306,27 @@ mod tests {
         let pref = Preferences::default();
         store(&path, &pref).unwrap();
         assert_eq!(load(&path).unwrap(), pref);
+    }
+
+    #[test]
+    fn names_belong_to_listed_games_without_a_built_in_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"games":["Mine.exe","cs2.exe","Empty.exe"],"game_names":{
+                "mine.EXE":"My: Game ","cs2.exe":"Counter","Empty.exe":"?","Gone.exe":"Gone"}}"#,
+        )
+        .unwrap();
+        let mut pref = load(&path).unwrap();
+        let names = |pref: &Preferences| Vec::from_iter(pref.settings.game_names.clone());
+        assert_eq!(names(&pref), [("Mine.exe".into(), "My Game".into())]);
+        store(&path, &pref).unwrap();
+        assert_eq!(load(&path).unwrap(), pref);
+        name_game(&mut pref.settings, "MINE.exe", "Better");
+        assert_eq!(names(&pref), [("Mine.exe".into(), "Better".into())]);
+        name_game(&mut pref.settings, "Mine.exe", " ");
+        assert!(names(&pref).is_empty());
     }
 
     #[test]

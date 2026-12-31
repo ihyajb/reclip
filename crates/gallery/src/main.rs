@@ -120,6 +120,8 @@ struct Gallery {
     sidebar: ClipList,
     games_scroll: UniformListScrollHandle,
     game_input: gpui::Entity<TextInput>,
+    naming: Option<panels::Naming>,
+    name_input: gpui::Entity<TextInput>,
     missing_games: bool,
     windows_scroll: UniformListScrollHandle,
     sidebar_visible: bool,
@@ -292,6 +294,8 @@ impl Gallery {
             sidebar: ClipList::default(),
             games_scroll: UniformListScrollHandle::new(),
             game_input: Self::game_field(window, cx),
+            naming: None,
+            name_input: Self::name_field(window, cx),
             missing_games: false,
             windows_scroll: UniformListScrollHandle::new(),
             sidebar_visible: false,
@@ -462,6 +466,7 @@ impl Gallery {
         if self.panel == Some(Panel::Rename) {
             self.rename = None;
         }
+        self.naming = None;
         self.update = None;
         if self.panel == Some(Panel::Delete) && self.deletion.is_some() {
             self.deletion = None;

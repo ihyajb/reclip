@@ -518,6 +518,7 @@ impl Gallery {
                 &self.rename_input,
                 &self.storage.input,
                 &self.game_input,
+                &self.name_input,
             ]
             .iter()
             .any(|field| field.read(cx).focused(window))
