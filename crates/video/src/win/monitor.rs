@@ -147,7 +147,7 @@ struct Failure {
 pub(super) struct Policy {
     target: Target,
     opengl: bool,
-    checked: Option<Instant>,
+    next_probe: Option<Instant>,
     failure: Option<Failure>,
 }
 
@@ -156,15 +156,26 @@ impl Policy {
         Self {
             target,
             opengl: false,
-            checked: None,
+            next_probe: None,
             failure: None,
         }
     }
 
+    // Windowed and background games rarely need a new probe. Once we
+    // detect OpenGL, check focus and monitor coverage on every frame.
+    fn should_probe(&mut self, now: Instant) -> bool {
+        if self.opengl {
+            return true;
+        }
+        if self.next_probe.is_some_and(|at| at > now) {
+            return false;
+        }
+        self.next_probe = Some(now + Duration::from_millis(125));
+        true
+    }
+
     pub fn wanted(&mut self) -> Option<Display> {
-        // A game can create its OpenGL context after its window. Between
-        // negative probes, skip the per-frame Win32 calls altogether.
-        if !self.opengl && self.checked.is_some_and(|at| at.elapsed() < RECHECK) {
+        if !self.should_probe(Instant::now()) {
             return None;
         }
         if unsafe { GetForegroundWindow() } != self.target.handle() {
@@ -173,7 +184,8 @@ impl Policy {
         }
         let display = fullscreen(self.target.handle())?;
         if !self.opengl {
-            self.checked = Some(Instant::now());
+            // Some games create their context after the window appears.
+            self.next_probe = Some(Instant::now() + RECHECK);
             self.opengl = nvidia_opengl(self.target.pid);
         }
         (self.opengl && self.allowed(display)).then_some(display)
@@ -323,21 +335,20 @@ impl Canvas {
         })
     }
 
-    fn ready(&self, context: &ID3D11DeviceContext) -> bool {
+    fn ready(&self, context: &ID3D11DeviceContext) -> Result<bool> {
         // The bindings report "not yet" as success, so read the flag as well.
         // acquire already flushed this query immediately after End.
         let mut done = BOOL(0);
         unsafe {
-            context
-                .GetData(
-                    &self.copied,
-                    Some((&raw mut done).cast()),
-                    size_of::<BOOL>() as u32,
-                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-                )
-                .is_ok()
-                && done.as_bool()
+            context.GetData(
+                &self.copied,
+                Some((&raw mut done).cast()),
+                size_of::<BOOL>() as u32,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            )?;
         }
+        // A failed query must release the queue and resume window capture.
+        Ok(done.as_bool())
     }
 }
 
@@ -430,7 +441,7 @@ impl Monitor {
             return Ok(None);
         };
         let canvas = &self.canvases[index];
-        if !canvas.ready(&self.context) {
+        if !canvas.ready(&self.context)? {
             return Ok(None);
         }
         self.check_display()?;
@@ -514,6 +525,20 @@ mod tests {
                 bottom: 1080,
             },
         }
+    }
+
+    #[test]
+    fn skip_idle_geometry_probes_but_always_recheck_an_opengl_game() {
+        let mut policy = Policy::new(Target { hwnd: 1, pid: 1 });
+        let now = Instant::now();
+        assert!(policy.should_probe(now));
+        assert!(!policy.should_probe(now + Duration::from_millis(16)));
+        assert!(policy.should_probe(now + Duration::from_millis(125)));
+        policy.next_probe = Some(now + RECHECK);
+        assert!(!policy.should_probe(now + Duration::from_millis(250)));
+        policy.opengl = true;
+        assert!(policy.should_probe(now + Duration::from_millis(251)));
+        assert!(policy.should_probe(now + Duration::from_millis(252)));
     }
 
     #[test]
