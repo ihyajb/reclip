@@ -243,6 +243,7 @@ impl Gallery {
             // editor around, but allow a pending file operation to finish.
             let _ = view.update(cx, |app, cx| {
                 app.connected = false;
+                app.sync_preview_visibility(false, cx);
                 if app.exporting.is_some() || app.deleting() || app.saving_library {
                     app.close_when_idle = true;
                 } else {
@@ -749,6 +750,7 @@ impl Gallery {
     // Retain their completed previews, but don't keep seeking off-screen.
     fn sync_preview_visibility(&mut self, window_visible: bool, cx: &mut Context<Self>) {
         let visible = window_visible
+            && self.connected
             && self.fullscreen.is_none()
             && !self.panel.is_some_and(Panel::is_settings);
         if self.waveforms.hidden == visible {

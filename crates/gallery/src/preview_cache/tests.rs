@@ -158,6 +158,37 @@ fn clear_and_disable_survive_restarts_and_ignore_late_writes() {
 }
 
 #[test]
+fn overlapping_galleries_cannot_repopulate_a_clear_or_override_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = clip(temp.path());
+    let dir = temp.path().join("cache");
+    let first = Cache::at(dir.clone());
+    let second = Cache::at(dir.clone());
+    let old = first.entry(&file);
+    assert!(old.save_card(&image(3), LENGTH));
+    let busy = writer_lock(&dir).unwrap();
+    assert!(second.entry(&file).card().is_some());
+    assert!(!second.entry(&file).save_card(&image(8), LENGTH));
+    assert!(second.configure(Some(0)).is_err());
+    drop(busy);
+    second.configure(None).unwrap();
+    assert!(!old.save_card(&image(5), LENGTH));
+    assert!(!old.enabled());
+    assert_eq!(first.limit(), DEFAULT_MB);
+    assert!(second.entry(&file).card().is_none());
+    let ongoing = first.entry(&file);
+    assert!(ongoing.save_card(&image(9), LENGTH));
+    second.configure(Some(0)).unwrap();
+    assert!(!ongoing.save_card(&image(12), LENGTH));
+    assert_eq!(first.limit(), 0);
+    assert!(!first.entry(&file).save_card(&image(15), LENGTH));
+    assert!(Index::scan(&dir).unwrap().entries.is_empty());
+    // Clearing from the older window also keeps the newer Off preference.
+    first.configure(None).unwrap();
+    assert_eq!(Cache::at(dir).limit(), 0);
+}
+
+#[test]
 fn invalidation_uses_unfiltered_clip_identity_and_only_the_requested_folder() {
     let temp = tempfile::tempdir().unwrap();
     let one = temp.path().join("first");
@@ -181,7 +212,11 @@ fn invalidation_uses_unfiltered_clip_identity_and_only_the_requested_folder() {
     assert!(cache.entry(&b).card().is_some());
     fs::remove_file(&b.path).unwrap();
     cache.maintenance(b.path.parent().unwrap(), &[]).run();
-    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    let remaining: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(remaining, ["writer.lock"]);
 }
 
 #[test]

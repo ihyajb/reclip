@@ -201,29 +201,53 @@ fn checksum(key: &str, body: &[u8]) -> [u8; 4] {
     hash.finalize().to_le_bytes()
 }
 
+// An older gallery may still be finishing an export after the recorder
+// restarts. Serialize publication with scans and settings changes across
+// processes. Cache hits never take this lock.
+fn writer_lock(root: &Path) -> io::Result<File> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join("writer.lock"))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+// One tiny preference before the window opens. A damaged preference
+// is treated as Off. Never guess that a disabled cache should run.
+fn preference(root: &Path) -> (u32, u64) {
+    let path = root.join(BUDGET);
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() && m.len() == 12 && previews::plain_directory(root) => {
+            let mut data = [0; 12];
+            if File::open(path)
+                .and_then(|mut f| f.read_exact(&mut data))
+                .is_err()
+            {
+                return (0, 0);
+            }
+            let limit = u32::from_le_bytes(data[..4].try_into().unwrap());
+            let generation = u64::from_le_bytes(data[4..].try_into().unwrap());
+            (if LIMITS.contains(&limit) { limit } else { 0 }, generation)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (DEFAULT_MB, 0),
+        _ => (0, 0),
+    }
+}
+
 impl Cache {
     pub fn local() -> Self {
         previews::directory().map(Self::at).unwrap_or_default()
     }
 
     pub(super) fn at(root: PathBuf) -> Self {
-        // One tiny preference before the window opens. A damaged preference
-        // is treated as Off. Never guess that a disabled cache should run.
-        let path = root.join(BUDGET);
-        let limit = match path.symlink_metadata() {
-            Ok(meta) if meta.is_file() && meta.len() == 4 && previews::plain_directory(&root) => {
-                let mut bytes = [0; 4];
-                let value = File::open(path)
-                    .and_then(|mut f| f.read_exact(&mut bytes))
-                    .map_or(0, |_| u32::from_le_bytes(bytes));
-                if LIMITS.contains(&value) { value } else { 0 }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => DEFAULT_MB,
-            _ => 0,
-        };
+        let (limit, generation) = preference(&root);
         Self(Arc::new(State {
             root: Some(root),
             limit: limit.into(),
+            generation: generation.into(),
             ..State::default()
         }))
     }
@@ -250,19 +274,38 @@ impl Cache {
         Ok(root)
     }
 
+    /// Called with the in-process index locked. A different gallery's Clear
+    /// invalidates earlier jobs even if the disk limit stayed the same.
+    fn writer(&self, root: &Path, index: &mut Option<Index>) -> io::Result<File> {
+        let lock = writer_lock(root)?;
+        let (limit, generation) = preference(root);
+        if generation != self.0.generation.load(Ordering::Acquire) || limit != self.limit() {
+            self.0.limit.store(limit, Ordering::Release);
+            self.0.generation.store(generation, Ordering::Release);
+            *index = None;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(lock)
+    }
+
     /// Set a persistent limit, or leave the preference alone and clear all
     /// previews. In-flight work may still display its result, but cannot
     /// recreate a file after the clear.
     pub fn configure(&self, limit: Option<u32>) -> io::Result<()> {
         let mut index = self.0.index.lock().unwrap();
         let root = self.root()?;
-        if let Some(limit) = limit {
-            if !LIMITS.contains(&limit) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            atomic_write(root, BUDGET, &limit.to_le_bytes())?;
-            self.0.limit.store(limit, Ordering::Release);
+        let _writer = writer_lock(root)?;
+        let (previous, generation) = preference(root);
+        let next = limit.unwrap_or(previous);
+        if !LIMITS.contains(&next) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
+        let generation = generation.wrapping_add(1);
+        let mut data = [0; 12];
+        data[..4].copy_from_slice(&next.to_le_bytes());
+        data[4..].copy_from_slice(&generation.to_le_bytes());
+        atomic_write(root, BUDGET, &data)?;
+        self.0.limit.store(next, Ordering::Release);
         let result = Index::scan(root).and_then(|fresh| {
             index
                 .insert(fresh)
@@ -270,7 +313,7 @@ impl Cache {
         });
         // Invalidate even workers that started during cleanup, before
         // allowing any of them to publish under the index lock.
-        self.0.generation.fetch_add(1, Ordering::AcqRel);
+        self.0.generation.store(generation, Ordering::Release);
         result
     }
 
@@ -381,6 +424,9 @@ impl Maintenance {
         if !current() {
             return;
         }
+        let Ok(_writer) = self.cache.writer(root, &mut guard) else {
+            return;
+        };
         if guard.is_none() {
             *guard = Index::scan(root).ok();
         }
@@ -486,6 +532,7 @@ impl Entry<'_> {
             return Ok(false);
         }
         let root = self.cache.root()?;
+        let writer = self.cache.writer(root, &mut guard)?;
         if guard.is_none() {
             *guard = Some(Index::scan(root)?);
         }
@@ -493,6 +540,7 @@ impl Entry<'_> {
         atomic_write(root, &key, &data)?;
         index.insert(key.clone(), SystemTime::now(), data.len() as u64);
         let trimmed = index.trim(root, self.cache.budget());
+        drop(writer);
         drop(guard);
         // A delete or rename may have won the race during publication.
         if !self.clip.unchanged() {
