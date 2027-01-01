@@ -400,7 +400,7 @@ fn direct_route(folder: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn dos_key(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn dos_key(path: &Path) -> io::Result<PathBuf> {
     use windows::Win32::Storage::FileSystem::GetLongPathNameW;
     use windows_core::HSTRING;
     let text = path
@@ -842,6 +842,7 @@ impl Store {
                 result = Err(error);
                 break;
             }
+            super::previews::discard(clip);
             recycled.push(clip);
         }
         drop(catalog);

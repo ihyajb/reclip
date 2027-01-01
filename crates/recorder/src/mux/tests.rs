@@ -546,6 +546,76 @@ fn assert_tones(path: &Path, checks: &[(usize, bool, bool)]) {
 }
 
 #[test]
+#[ignore = "requires ffmpeg with libx264 on PATH"]
+fn sound_continues_across_a_still_picture_until_muted() {
+    use crate::recording::{Message, Plan, Recorder};
+
+    let temp = tempfile::tempdir().unwrap();
+    let plan = Plan {
+        folder: temp.path().to_owned(),
+        game: "Still".into(),
+        when: Local::now(),
+        mix: raw(),
+        apps: Vec::new(),
+    };
+    let (send, receive) = std::sync::mpsc::channel();
+    let recorder = Recorder::start(plan, move |outcome| send.send(outcome).unwrap()).unwrap();
+    let tap = recorder.tap();
+    tap.send(Message::Start(320, 180));
+    let mut frames = encoded_frames(TEST_VIDEO, 60).into_iter();
+    // One second of motion, 35 seconds on the last P-frame, then the
+    // remaining second of the same GOP. The game tone never stops.
+    for tick in 0..37 * 300 {
+        let pts = SECOND + tick * SECOND / 300;
+        if tick == 36 * 300 {
+            tap.send(Message::ClearMic);
+        }
+        if tick % 10 == 0 && !(300..36 * 300).contains(&tick) {
+            tap.send(Message::Picture(Arc::new(Picture {
+                pts,
+                duration: SECOND / 30,
+                key: tick == 0,
+                data: frames.next().unwrap(),
+            })));
+        }
+        if tick % 3 == 0 {
+            tap.send(Message::Game(marker(pts)));
+            if (3 * 300..36 * 300).contains(&tick) {
+                tap.send(Message::Mic(tone(pts, 500., 1)));
+            }
+        }
+    }
+    tap.send(Message::Stop(38 * SECOND));
+    recorder.join();
+    let outcome = receive.recv().unwrap();
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.parts.len(), 1);
+    assert_eq!(outcome.parts[0].duration_ms, 37_000);
+    let path = &outcome.parts[0].path;
+    assert_tones(
+        path,
+        &[
+            (1_400, false, true),
+            (12_500, true, true),
+            (27_000, true, true),
+            (34_000, false, true),
+            (36_500, false, true),
+        ],
+    );
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(path)
+        .args(["-an", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 #[ignore = "requires ffmpeg with libx264 and ffprobe on PATH"]
 fn mic_only_and_mixed_replays_share_one_stereo_track_through_trim() {
     use reclip_media::{ExportOptions, Quality, export, probe};

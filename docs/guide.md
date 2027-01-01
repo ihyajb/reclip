@@ -44,11 +44,13 @@ Click the gear or press **Ctrl+,** for settings. The page has its own menu on th
 
 Press **Alt+F8** during a game to record everything, and press it again to stop. **Record** in the title bar and the tray menu do the same. Change or remove the key under [**Settings → Keybinds**](keybinds.png). If another program already uses Alt+F8, the key turns yellow there and the buttons still work.
 
+If you already used **Alt+F8** to save replays before upgrading, it keeps that job. Pick a different key for full recordings or use **Record** and **Stop**.
+
 - **The replay pauses while you record.** Your save keys add a **bookmark** instead, and so does **Bookmark** in the title bar. The replay fills up again after you stop.
 - **The video goes straight to your clips folder**, so its length is limited by your drive and not by memory. Balanced uses about 5.5 GB an hour. The Keybinds page shows the number for your settings. Reclip needs 2 GB of free space to start, and stops and saves when less than 1 GB is left.
-- **A crash or power cut doesn't cost you the recording.** Unfinished videos end in `.recording`. Reclip repairs them the next time it starts. You may lose the last few seconds.
+- **Sound continues over a still picture.** If both picture and sound stop, Reclip keeps up to 30 seconds of the quiet gap.
+- **Unfinished videos end in `.recording`.** After a crash, Reclip tries to recover the complete parts on its next start. You may lose the last few seconds. If it can't recognize a damaged recording, it leaves the file in place.
 - **Minimizing the game puts the recording on hold** until you restore it. Closing the game, choosing **Pause** or quitting Reclip saves it. Recording stays with the game it started with.
-- If the picture doesn't change for more than 30 seconds, the rest of that wait is left out.
 - Changing the size of the game window continues the recording in a second file. New quality settings apply after you stop.
 - Turning off your mic or an app also removes the last few seconds of its sound from the recording. Everything before that is already saved.
 - Recordings never count toward the [storage limit](#manage-storage) and are never cleaned up automatically.
@@ -124,7 +126,9 @@ Press **Esc** to return to the editor or **Ctrl+L** to go straight to Clips. If 
 
 ## Trim and share
 
-The timeline fills in one thumbnail at a time. Each shows the middle of its interval. Click the time ruler or drag the orange playhead to inspect any part of a clip. Press **I** to mark the start and **O** to mark the end. You can scrub past either handle to extend a cut. Playback and export use only the selection.
+The timeline shows 12 pictures, each from the middle of its interval. On the first visit, the start, middle and end fill in first. When you zoom, the old pictures stay at their original times until the new ones arrive. The [preview cache](#preview-cache) lets Reclip show the whole strip together on later visits.
+
+Click the time ruler or drag the orange playhead to inspect any part of a clip. Press **I** to mark the start and **O** to mark the end. You can scrub past either handle to extend a cut. Playback and export use only the selection.
 
 For clips with audio, the [waveform below the pictures](editor.png) helps you find a sound or a quiet gap. Click or drag anywhere on the waveform to scrub. **Adjust audio** updates it to match the applied mix. Muting the player or removing audio from exports leaves the waveform visible. Imported clips without an editable mix show one audio track.
 
@@ -177,6 +181,16 @@ Only unstarred, unrenamed replays saved by Reclip count. Full recordings don't. 
 **The folder can exceed the limit.** Favorites, renamed files, imports, exports, recording checks and clips from early builds stay outside the budget. Files in the Recycle Bin still take up disk space until you empty it. Reclip never empties the bin.
 
 Use a local NTFS folder without links or junctions. Reclip keeps favorites, game labels and storage settings per folder under `%LOCALAPPDATA%\Reclip\libraries`. Renaming or moving files outside Reclip can break those associations. If the folder is deleted and made again, a limit set for the old one stays paused until you turn it off and choose it again.
+
+### Preview cache
+
+The first time you browse a clip, the gallery saves its thumbnail on this PC. Opening the clip also saves its timeline pictures and the waveform for the current audio mix. Renaming a clip in Reclip keeps its previews. While the gallery has focus and the visible thumbnails are ready, it can prepare the newest replay's timeline in advance. Closing the gallery stops that work.
+
+**Settings → Storage → Preview cache** shows the space used across all clip folders. The default limit is **128 MB**. Choose **64**, **128**, **256** or **512 MB**, or **Off** to stop saving previews. This limit is separate from the replay storage limit.
+
+**Clear cache** removes saved previews for every folder and keeps the limit you chose. Turning the cache off also clears it. Both leave your videos, favorites and edits alone. Pictures already in memory can stay visible until the gallery closes. If caching is on, previews build up again as you browse.
+
+The files under `%LOCALAPPDATA%\Reclip\previews` contain small images and waveform heights. They can show what's in a video. Reclip removes the matching previews when you delete a clip in the app. If you delete files elsewhere, reopen that folder in Reclip to refresh it. Clear the cache before uninstalling if you want those previews removed.
 
 ## Change the color
 

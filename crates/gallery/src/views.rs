@@ -674,6 +674,7 @@ impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.clear_outside_hover(window, cx);
         self.sync_fullscreen(window, cx);
+        self.sync_preview_visibility(window.is_visible(), cx);
         let watching = self.fullscreen.is_some();
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);

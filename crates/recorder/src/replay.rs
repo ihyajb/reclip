@@ -128,6 +128,21 @@ impl<const FRAME: usize> AudioBuffer<FRAME> {
             .cloned()
             .collect()
     }
+
+    /// Move the tail to the writer without copying PCM unless a replay save
+    /// still needs it. Keep a packet that straddles the starting keyframe.
+    fn handoff(&mut self, from: u64) -> impl Iterator<Item = Sound> {
+        let first = self
+            .packets
+            .iter()
+            .position(|s| Self::end(s) > from)
+            .unwrap_or(self.packets.len());
+        let bytes = &mut self.bytes;
+        self.packets.drain(first..).map(|sound| {
+            *bytes -= sound.pcm.capacity();
+            Arc::unwrap_or_clone(sound)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -219,24 +234,35 @@ impl Replay {
             received: self.received,
             ..Self::empty(self.span, self.video_limit)
         };
-        let old = std::mem::replace(self, fresh);
+        let mut old = std::mem::replace(self, fresh);
         if self.width > 0 {
             tap.send(Message::Start(self.width, self.height));
         }
         if let Some(group) = old.groups.back() {
-            for picture in &group.pictures {
+            // Hand off a picture and its sound together. Sending a long GOP
+            // or an entire source first could settle the mix before the
+            // microphone and other apps have had a chance to contribute.
+            let mut game = old.playback.handoff(group.start).peekable();
+            let mut mic = old.mic.handoff(group.start).peekable();
+            let mut apps: Vec<_> = old
+                .apps
+                .iter_mut()
+                .map(|app| (&app.id, app.buffer.handoff(group.start).peekable()))
+                .collect();
+            for (i, picture) in group.pictures.iter().enumerate() {
                 tap.send(Message::Picture(picture.clone()));
-            }
-            let (from, to) = (group.start, u64::MAX);
-            for sound in old.playback.snapshot(from, to) {
-                tap.send(Message::Game(Sound::clone(&sound)));
-            }
-            for sound in old.mic.snapshot(from, to) {
-                tap.send(Message::Mic(Sound::clone(&sound)));
-            }
-            for app in &old.apps {
-                for sound in app.buffer.snapshot(from, to) {
-                    tap.send(Message::App(app.id.clone(), Sound::clone(&sound)));
+                let next = group.pictures.get(i + 1);
+                let before_next = |s: &Sound| next.is_none_or(|p| s.pts < p.pts);
+                while let Some(sound) = game.next_if(before_next) {
+                    tap.send(Message::Game(sound));
+                }
+                while let Some(sound) = mic.next_if(before_next) {
+                    tap.send(Message::Mic(sound));
+                }
+                for (app, packets) in &mut apps {
+                    while let Some(sound) = packets.next_if(before_next) {
+                        tap.send(Message::App((*app).clone(), sound));
+                    }
                 }
             }
         }

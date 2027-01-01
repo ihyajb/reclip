@@ -302,6 +302,10 @@ fn download(
                     assert!(y < input.height as usize);
                     slice::from_raw_parts(src.add(y * pitch), row_bytes)
                 });
+            } else if pitch == width {
+                // A packed NV12 staging surface has contiguous Y and UV
+                // planes. One copy replaces 1,080 row copies at 720p.
+                ptr::copy_nonoverlapping(src, lock.data, bytes);
             } else {
                 ensure!(pitch >= width, "Invalid NV12 row pitch");
                 for y in 0..height * 3 / 2 {

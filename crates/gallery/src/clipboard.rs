@@ -56,16 +56,16 @@ fn data_object(paths: &[PathBuf]) -> Result<IDataObject> {
     unsafe { SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject) }
 }
 
-fn copy(paths: &[PathBuf], expected: Option<u32>) -> Result<bool> {
+fn copy(paths: &[PathBuf], expected: u32) -> Result<bool> {
     // SAFETY: This is a dedicated STA. The shell object and the source paths
     // live through the flush, so paste still works after this thread exits.
     unsafe {
         OleInitialize(None)?;
         let _apartment = Apartment;
         let data = data_object(paths)?;
-        // A long render can outlive the user's next Copy. Check just before
+        // The shell or a long render can outlive the next Copy. Check before
         // the write. Windows does not offer an atomic compare-and-set here.
-        if expected.is_some_and(|old| sequence() != old) {
+        if sequence() != expected {
             return Ok(false);
         }
         OleSetClipboard(&data)?;
@@ -74,10 +74,7 @@ fn copy(paths: &[PathBuf], expected: Option<u32>) -> Result<bool> {
     }
 }
 
-pub async fn copy_paths(
-    paths: Vec<PathBuf>,
-    expected: Option<u32>,
-) -> std::result::Result<(), String> {
+pub async fn copy_paths(paths: Vec<PathBuf>, expected: u32) -> std::result::Result<(), String> {
     let (tx, rx) = async_channel::bounded(1);
     thread::Builder::new()
         .name("copy-clip".into())
@@ -110,10 +107,11 @@ impl Gallery {
         if self.copying {
             return;
         }
+        let before = sequence();
         self.copying = true;
         cx.spawn(async move |view, cx| {
             let count = paths.len();
-            let result = copy_paths(paths, None).await;
+            let result = copy_paths(paths, before).await;
             let _ = view.update(cx, |app, cx| {
                 app.copying = false;
                 match result {
@@ -182,7 +180,7 @@ mod tests {
         let target = [file.clone()];
         let before = sequence();
         assert!(
-            thread::spawn(move || copy(&target, Some(before)))
+            thread::spawn(move || copy(&target, before))
                 .join()
                 .unwrap()
                 .unwrap()
@@ -192,7 +190,7 @@ mod tests {
         assert_ne!(changed, before);
         let target = [file.clone()];
         assert!(
-            !thread::spawn(move || copy(&target, Some(before)))
+            !thread::spawn(move || copy(&target, before))
                 .join()
                 .unwrap()
                 .unwrap()

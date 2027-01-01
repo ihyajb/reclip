@@ -108,6 +108,7 @@ If the game fails to record, check whether the built-in test works, whether Wind
 1. Set **Replay length** to 30 seconds. Record a window with a visible running clock and continuous motion. Use **Save replay** or **F8** at 30, 34, 60 and 64 seconds. All four files should cover about 30 seconds, allowing a little extra time at a keyframe. Check that the second file includes the first clip's final 26 seconds and the next four. A save takes its snapshot at the time of the request, even when another file is still being written.
 2. Repeat with a window which changes only a couple of times a second. With a driver that spaces out keyframes, saving may take longer. Use **Save again** or **F8** while the first file is being written. Check both results. A third save must wait for one to finish. A genuine interruption of more than three seconds, a minimized target, a new encoder or another game begins a new replay. Until its first keyframe arrives, saving returns the earlier footage. **Pause** and a change of audio source discard it.
 3. With a window you have permission to record, select **Settings → Recorder → Hide capture border**. Accept or deny the Windows request if prompted. Verify the live replay time continues. If allowed and no other recorder requires the border, check the outline clears, then disable the option and check the outline returns. Denial should leave capture running. Use **Windows settings** next to the checkbox to check the machine's screenshot border permissions. On a managed PC, leave policy in place.
+4. On NVIDIA, use a fullscreen OpenGL game that switches to desktop duplication. Put distinct, harmless markers on two equal-resolution displays. Move the focused game with **Win+Shift+←** or **Win+Shift+→** without first switching apps. Save before and after. The old desktop should never appear in the clip. Repeat with different display scales, an Alt+Tab, and a return to windowed mode.
 
 ## Check a full recording
 
@@ -116,6 +117,7 @@ If the game fails to record, check whether the built-in test works, whether Wind
 3. Record again and end **reclip.exe** in Task Manager. Start Reclip. The `.recording` file should turn into an MP4 that plays up to the last few seconds.
 4. Mute the mic while talking during a recording. Your voice should stop a few seconds before the click at most, and never continue after it. Close the game during a recording. The file should be saved by itself.
 5. Record with a game that uses the whole GPU and compare its frame times with the normal replay. `recorder.log` shows any change of GPU priority.
+6. Keep the picture still for over 35 seconds with continuous game sound and microphone input. Drop a bookmark, mute the mic, resume motion and stop. Check playback, timestamps and the separate tracks. Repeat with a minimize and restore. The minimized interval should be absent.
 
 ## Check the microphone
 
@@ -146,6 +148,16 @@ If the game fails to record, check whether the built-in test works, whether Wind
 6. Use a clip with motion across the whole recording. Compare the middle of each of the 12 timeline cells with the picture at the playhead. Switch clips, minimize the window and try a rename while thumbnails are still loading. Frames from a previous clip must never fill the new strip. A scene that actually stays still can have matching thumbnails. The optional `all_twelve_timeline_cells_seek_independently_between_keyframes` test exercises 12 different pictures in one long group of frames. Windows uses individual frame requests to avoid [a reported problem with repeated batch thumbnails](https://github.com/microsoft/WindowsAppSDK/issues/5049).
 
 7. Record a game that has no icon yet, then refresh. Check that its own icon replaces the controller on clips, headings and [**Filters**](filters.png). Pick a game by pattern in **Settings → Known games**, such as `Game_*.exe`, and confirm it starts buffering. Open Minecraft Java Edition next to another Java app and check that only Minecraft records and that its clip is named Minecraft.
+
+### Preview cache
+
+Use a disposable library with eight moving clips and one favorite. **Clear cache** affects every folder for the current account, so use a separate test account if you want to keep existing previews.
+
+1. In **Settings → Storage**, clear the cache and choose 128 MB. Close and reopen the gallery. Let the cards finish and open a clip with audio. Wait for all 12 timeline images and its waveform. Record the time from launch to the last thumbnail and from clicking the clip to the last timeline image.
+2. Close just the gallery, reopen it, toggle Favorites five times and open the same clip. Compare the same intervals. Look under `%LOCALAPPDATA%\Reclip\previews` for eight `.card` files plus a `.strip` and `.peaks` for the clip. A recently saved replay may have a strip too. Check that unchanged hits keep their modification times.
+3. Save while the grid is active, then open that replay partway through preparation. Early frames should appear without starting over. Zoom, pan, switch clips quickly, enter fullscreen and open Settings. Return to the editor and check the timestamps and waveform. Change the applied audio mix and check that the peaks change with it.
+4. Use a disposable clip to test renaming, replacing and deleting it. A successful in-app rename should reuse the images and keep the usage total unchanged. A replacement with the old name should get its own images. Corrupt one test preview with the gallery closed. It should rebuild from the MP4. Neither operation should affect a different folder's cache.
+5. Choose **Off**, close immediately, then reopen. Check that Off persists and that browsing creates no new preview files. Return to 128 MB, browse again, then try **Clear cache**. The choice should persist and the original videos should stay intact.
 
 ### Fullscreen playback and waveforms
 
@@ -257,6 +269,8 @@ The media fixtures require `ffmpeg` with libx264 and `ffprobe` on PATH. They cre
 
 ```powershell
 cargo test --locked -p reclip-media --test mp4 -- --ignored --test-threads=1
+cargo test --locked -p reclip-gallery a_real_saved_replay -- --ignored
+cargo test --locked -p reclip-recorder sound_continues_across_a_still_picture -- --ignored
 cargo test --locked -p reclip-recorder mp4_roundtrip -- --ignored
 cargo test --locked -p reclip-recorder mic_only_and_mixed -- --ignored
 cargo test --locked -p reclip-video cuts_decode -- --ignored

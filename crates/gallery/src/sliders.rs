@@ -48,6 +48,14 @@ fn bitrate(fraction: f32) -> u32 {
     min + ((max - min) as f32 * fraction.clamp(0., 1.)).round() as u32
 }
 
+/// Start at the displayed level. Pressing Down on a muted preview must
+/// leave the remembered volume intact for the next explicit unmute.
+fn nudge_volume(volume: f32, muted: bool, step: i32) -> Option<f32> {
+    let shown = if muted { 0. } else { volume };
+    let next = (shown + 0.05 * step as f32).clamp(0., 1.);
+    (shown != next).then_some(next)
+}
+
 impl Drag {
     pub fn cursor(&self) -> CursorStyle {
         match self {
@@ -303,8 +311,8 @@ impl Gallery {
                         let value = (app.snapshot.settings.buffer_seconds as i32 + step)
                             .clamp(MIN_SECONDS as i32, MAX_SECONDS as i32);
                         app.send(Command::SetBuffer(value as u32), cx);
-                    } else {
-                        app.set_volume(app.volume + 0.05 * step as f32);
+                    } else if let Some(next) = nudge_volume(app.volume, app.muted, step) {
+                        app.set_volume(next);
                     }
                     cx.notify();
                     window.prevent_default();
@@ -422,6 +430,15 @@ impl Gallery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_keys_start_at_the_displayed_level() {
+        assert_eq!(nudge_volume(1., true, -1), None);
+        assert_eq!(nudge_volume(1., true, 1), Some(0.05));
+        assert_eq!(nudge_volume(1., false, -1), Some(0.95));
+        assert_eq!(nudge_volume(1., false, 1), None);
+        assert_eq!(nudge_volume(0.02, false, -1), Some(0.));
+    }
 
     #[test]
     fn the_bitrate_slider_reaches_every_value() {

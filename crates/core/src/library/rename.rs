@@ -121,6 +121,10 @@ impl RenameTarget {
         })
     }
 
+    pub fn original(&self) -> &Clip {
+        &self.clip
+    }
+
     /// Rename on a worker after any active preview has released the file.
     pub fn rename(self, stem: &str) -> io::Result<Clip> {
         let path = rename_path(&self.clip, stem)?;
@@ -137,6 +141,7 @@ impl RenameTarget {
             ),
             _ => error,
         })?;
+        super::previews::discard(&self.clip);
         Ok(Clip {
             name: path.file_stem().unwrap().to_string_lossy().into_owned(),
             path,

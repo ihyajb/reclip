@@ -1,5 +1,5 @@
 //! Bounded, timeline-aligned peak extraction. Each active track owns one
-//! small PCM block. The result contains no PCM and never touches disk.
+//! small PCM block. Cached peaks in the gallery contain no PCM.
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -16,7 +16,7 @@ const MAX_BINS: u64 = 16 * WAVEFORM_BINS as u64;
 /// Half a day. More than any drive is likely to hold.
 const MAX_DURATION_MS: u64 = 12 * 3_600_000;
 
-fn bins(duration_ms: u64) -> usize {
+pub fn bins(duration_ms: u64) -> usize {
     (duration_ms / 50).clamp(WAVEFORM_BINS as u64, MAX_BINS) as usize
 }
 
@@ -92,32 +92,62 @@ pub fn waveform(
         if stop() {
             return Ok(None);
         }
-        let blocks: Vec<_> = tracks.iter().map(|t| (&t.block, t.gain)).collect();
-        cursor = accumulate(&mut peaks, cursor, frames, &blocks);
+        // The recorded mix or up to three selected stems. Borrow each
+        // decoder's current block without allocating a Vec for every packet.
+        let mut inputs = [(&tracks[0].block, 0); 3];
+        let blocks = &mut inputs[..tracks.len()];
+        for (slot, track) in blocks.iter_mut().zip(&tracks) {
+            *slot = (&track.block, track.gain);
+        }
+        cursor = accumulate(&mut peaks, cursor, frames, blocks);
     }
     Ok((!cancelled()).then_some(peaks))
 }
 
 // Accumulate only the overlap for which every decoder has responded.
 // Advance over gaps without compressing time. An ended track (start = MAX)
-// contributes silence until the others finish. Gain and channel mixing
-// happen before peak detection, preserving both clipping and cancellation.
+// contributes silence until the others finish.
 fn accumulate(peaks: &mut [u8], cursor: i64, frames: i64, tracks: &[(&Block, i32)]) -> i64 {
     let first = tracks.iter().map(|(b, _)| b.start).min();
-    let start = cursor.max(first.unwrap_or(i64::MAX));
+    let mut pos = cursor.max(first.unwrap_or(i64::MAX));
     let end = tracks.iter().map(|(b, _)| b.end()).fold(frames, i64::min);
-    for pos in start..end {
-        let mut sum = [0; 2];
-        for (block, gain) in tracks {
-            let [left, right] = block.get(pos);
-            sum[0] += i32::from(left) * gain;
-            sum[1] += i32::from(right) * gain;
-        }
-        let peak = sum[0].unsigned_abs().max(sum[1].unsigned_abs());
-        let bin = (pos * peaks.len() as i64 / frames) as usize;
+    let bins = peaks.len() as u64;
+    while pos < end {
+        // The first frame in the next bin is ceil((bin + 1) * frames / bins).
+        // Recompute the bin at each boundary since short clips skip bins.
+        let bin = pos as u64 * bins / frames as u64;
+        let boundary = ((bin + 1) * frames as u64).div_ceil(bins) as i64;
+        let next = boundary.min(end);
+        let peak = if let &[(block, gain)] = tracks {
+            // With a single source, apply its gain just once to the
+            // loudest sample across both channels in this part of the bin.
+            let range = (pos - block.start) as usize..(next - block.start) as usize;
+            let loudest = block.pcm[range]
+                .as_flattened()
+                .iter()
+                .map(|s| s.unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            u32::from(loudest) * gain as u32
+        } else {
+            // Separate stems can cancel each other. Keep the signed
+            // per-frame sum before comparing amplitudes.
+            let mut peak = 0;
+            for frame in pos..next {
+                let mut sum = [0; 2];
+                for (block, gain) in tracks {
+                    let [left, right] = block.get(frame);
+                    sum[0] += i32::from(left) * gain;
+                    sum[1] += i32::from(right) * gain;
+                }
+                peak = peak.max(sum[0].unsigned_abs()).max(sum[1].unsigned_abs());
+            }
+            peak
+        };
         const FULL: u32 = 32768 * 100;
         let scaled = ((peak * 255 + FULL / 2) / FULL).min(255) as u8;
-        peaks[bin] = peaks[bin].max(scaled);
+        peaks[bin as usize] = peaks[bin as usize].max(scaled);
+        pos = next;
     }
     end
 }
@@ -182,25 +212,36 @@ impl Block {
         );
         self.start = start;
         self.pcm.clear();
-        self.pcm
-            .extend(data.chunks_exact(2 * channels).map(|frame| {
-                let (samples, _) = frame.as_chunks::<2>();
-                match samples {
-                    [mono] => [i16::from_le_bytes(*mono); 2],
-                    [left, right] => [i16::from_le_bytes(*left), i16::from_le_bytes(*right)],
-                    _ => {
-                        // Surround imports have no separate stems. Preserve
-                        // their loudest channel without phase cancellation.
-                        let loudest = samples
+        match channels {
+            1 => self.pcm.extend(
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|s| [i16::from_le_bytes(*s); 2]),
+            ),
+            2 => self.pcm.extend(
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&[a, b, c, d]| [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])]),
+            ),
+            _ => {
+                // Surround imports have no separate stems. Preserve
+                // their loudest channel without phase cancellation.
+                self.pcm
+                    .extend(data.chunks_exact(2 * channels).map(|frame| {
+                        let loudest = frame
+                            .as_chunks::<2>()
+                            .0
                             .iter()
                             .copied()
                             .map(i16::from_le_bytes)
                             .max_by_key(|s| s.unsigned_abs())
                             .unwrap();
                         [loudest; 2]
-                    }
-                }
-            }));
+                    }));
+            }
+        }
         Ok(())
     }
 }
@@ -225,6 +266,49 @@ mod tests {
         assert_eq!(pos, 2);
         assert_eq!(accumulate(&mut peaks, pos, 8, &[(&b, 100)]), 8);
         assert_eq!(peaks, [255, 32, 0, 0, 0, 64, 0, 128]);
+    }
+
+    #[test]
+    fn single_source_matches_per_frame_mixing_at_uneven_bin_and_block_edges() {
+        let silent = Block {
+            start: i64::MAX,
+            ..Block::default()
+        };
+        let pcm = (0..1057)
+            .map(|i| [(i * 7919) as i16, (i * 997) as i16])
+            .collect::<Vec<_>>();
+        for (frames, bins) in [(131, 4096), (1001, 9), (72_019, 4096), (1_440_000, 4096)] {
+            for gain in [1, 37, 100] {
+                let (mut fast, mut mixed) = (vec![0; bins], vec![0; bins]);
+                let mut reference = vec![0; bins];
+                let mut cursor = 0;
+                for start in [-13, 1024, 2501, frames - 500] {
+                    if cursor == frames {
+                        break;
+                    }
+                    let mut block = Block {
+                        start,
+                        pcm: pcm.clone(),
+                    };
+                    block.pcm[31] = [0, i16::MIN];
+                    let source = (&block, gain);
+                    let end = accumulate(&mut fast, cursor, frames, &[source]);
+                    assert_eq!(end, block.end().min(frames));
+                    accumulate(&mut mixed, cursor, frames, &[source, (&silent, 100)]);
+                    for pos in cursor.max(start)..end {
+                        let [l, r] = block.get(pos);
+                        let level = u32::from(l.unsigned_abs().max(r.unsigned_abs())) * gain as u32;
+                        let full = 32768 * 100;
+                        let scaled = (level * 255 + full / 2) / full;
+                        let bin = (pos * bins as i64 / frames) as usize;
+                        reference[bin] = reference[bin].max(scaled as u8);
+                    }
+                    assert_eq!(fast, reference);
+                    assert_eq!(mixed, reference);
+                    cursor = end;
+                }
+            }
+        }
     }
 
     #[test]
@@ -263,6 +347,9 @@ mod tests {
         assert!(block.set(0, 2, &[0, 0, 0]).is_err());
         block.set(1, 1, &[64, 0]).unwrap();
         assert_eq!(block.get(1), [64; 2]);
+        block.set(2, 2, &[1, 0, 0, 128, 255, 255, 4, 2]).unwrap();
+        assert_eq!(block.get(2), [1, i16::MIN]);
+        assert_eq!(block.get(3), [-1, 516]);
         block.set(4, 3, &[1, 0, 0, 0, 0, 128]).unwrap();
         assert_eq!(block.get(4), [i16::MIN; 2]);
     }

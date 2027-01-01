@@ -187,7 +187,7 @@ struct Controller {
     watch_windows: bool,
     /// The gallery is waiting for a new shortcut to be pressed.
     listening: bool,
-    sent: Option<Snapshot>,
+    sent: Option<Arc<Snapshot>>,
     config_path: PathBuf,
     state: Snapshot,
     border: CaptureBorder,
@@ -730,10 +730,13 @@ impl Controller {
             }
         }
         if let Some(editor) = self.gallery.as_ref()
-            && self.sent.as_ref() != Some(&self.state)
+            && self.sent.as_deref() != Some(&self.state)
         {
-            editor.send(&self.state);
-            self.sent = Some(self.state.clone());
+            // The pipe worker and the next comparison can share one copy of
+            // the settings, game list and any open window or audio pickers.
+            let state = Arc::new(self.state.clone());
+            editor.send(state.clone());
+            self.sent = Some(state);
         }
     }
 
@@ -1402,7 +1405,7 @@ impl Controller {
             }
             Command::SetUpdateReminders(enabled) => {
                 settings.update_reminders = enabled;
-                if !enabled && self.hold.is_none() {
+                if !enabled && !self.auto_update() {
                     self.releases.disable();
                     self.show_updates();
                 }
@@ -1413,6 +1416,14 @@ impl Controller {
                     "This copy of Reclip wasn't installed, so it can't update itself."
                 );
                 settings.auto_update = enabled;
+                if !enabled {
+                    if !settings.update_reminders {
+                        self.releases.disable();
+                    }
+                    self.updater.cancel_automatic(self.hold.is_some());
+                    self.release_hold();
+                    self.show_updates();
+                }
             }
             Command::InstallUpdate(release) => {
                 ensure!(
@@ -1439,8 +1450,23 @@ impl Controller {
                 return Ok(());
             }
             Command::SetAuto(enabled) => settings.auto = enabled,
-            Command::SetShortcuts(list) => settings.shortcuts = valid_shortcuts(&list),
-            Command::SetRecordKey(key) => settings.record_key = key,
+            Command::SetShortcuts(list) => {
+                let shortcuts = valid_shortcuts(&list);
+                ensure!(
+                    settings
+                        .record_key
+                        .is_none_or(|key| !key.saves_replay(&shortcuts)),
+                    "That key already starts and stops a full recording."
+                );
+                settings.shortcuts = shortcuts;
+            }
+            Command::SetRecordKey(key) => {
+                ensure!(
+                    key.is_none_or(|key| !key.saves_replay(&settings.shortcuts)),
+                    "That key already saves a replay."
+                );
+                settings.record_key = key;
+            }
             Command::EditShortcuts(listening) => {
                 self.listening = listening && self.gallery.is_some();
                 return Ok(());

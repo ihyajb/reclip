@@ -158,7 +158,7 @@ impl Gallery {
         self.refresh_queued |= self.scanning;
     }
 
-    fn end_library_edit(&mut self, ok: bool, cx: &mut Context<Self>) {
+    pub(super) fn end_library_edit(&mut self, ok: bool, cx: &mut Context<Self>) {
         self.saving_library = false;
         if !ok && self.connected {
             self.close_when_idle = false;
@@ -405,10 +405,11 @@ impl Gallery {
             self.waveforms.closing(&old),
             self.hover.closing(),
         ];
+        let cache = self.previews.disk.clone();
         let worker = cx.background_executor().spawn(async move {
             wait_for_release(readers)?;
             let store = Store::for_folder(&folder)?;
-            let new = target.rename(&stem)?;
+            let new = cache.rename(target, &stem)?;
             // The OS move is final, even if saving the star or game label
             // fails. Always reopen the editor at the new location.
             let metadata = store.renamed(&old, &new, game.as_deref());

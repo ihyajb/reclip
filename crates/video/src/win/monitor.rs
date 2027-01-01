@@ -29,12 +29,12 @@ use windows::{
 use super::graphics;
 use crate::{
     Target,
-    timing::{Cadence, Size, qpc_ticks},
+    timing::{Cadence, SECOND, Size, qpc_ticks},
 };
 
 /// Tabbing in briefly leaves other windows on screen. Skip those pictures, but
 /// switch at once so the mouse doesn't blink.
-const SETTLE: Duration = Duration::from_millis(300);
+const SETTLE: u64 = 3 * SECOND / 10;
 const RECHECK: Duration = Duration::from_secs(1);
 /// Newer Windows versions can refuse these games every time. Each try interrupts
 /// window capture, so stop until the player comes back to the game.
@@ -42,12 +42,35 @@ const MAX_FAILURES: u32 = 5;
 /// Duplication that lasted this long works on this PC.
 const PROVEN: Duration = Duration::from_secs(10);
 
-/// The monitor this window covers while it has focus.
-fn covered(hwnd: HWND) -> Option<(HMONITOR, RECT)> {
+/// Duplication stays bound to a particular output, even if a borderless
+/// window jumps directly to another display at the same resolution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Display {
+    monitor: HMONITOR,
+    area: RECT,
+}
+
+impl Display {
+    fn matches(self, desc: &DXGI_OUTPUT_DESC) -> bool {
+        desc.AttachedToDesktop.as_bool()
+            && desc.Monitor == self.monitor
+            && desc.DesktopCoordinates == self.area
+    }
+
+    pub fn still_covered(self, current: Option<Self>) -> bool {
+        current == Some(self)
+    }
+
+    pub fn fits(self, size: Size) -> bool {
+        self.area.right - self.area.left == size.width as i32
+            && self.area.bottom - self.area.top == size.height as i32
+    }
+}
+
+/// The monitor this window fills. Check focus separately, so window capture
+/// can skip the geometry queries between checks for an OpenGL context.
+fn fullscreen(hwnd: HWND) -> Option<Display> {
     unsafe {
-        if GetForegroundWindow() != hwnd {
-            return None;
-        }
         let mut client = RECT::default();
         let mut origin = POINT::default();
         GetClientRect(hwnd, &mut client).ok()?;
@@ -67,7 +90,7 @@ fn covered(hwnd: HWND) -> Option<(HMONITOR, RECT)> {
             && origin.y == area.top
             && client.right == area.right - area.left
             && client.bottom == area.bottom - area.top)
-            .then_some((monitor, area))
+            .then_some(Display { monitor, area })
     }
 }
 
@@ -87,7 +110,10 @@ fn nvidia_opengl(pid: u32) -> bool {
             if pid == search.pid {
                 let mut class = [0u16; 32];
                 let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
-                search.found = String::from_utf16_lossy(&class[..len]) == "NVOpenGLPbuffer";
+                search.found = class[..len]
+                    .iter()
+                    .copied()
+                    .eq("NVOpenGLPbuffer".encode_utf16());
             }
             (!search.found).into()
         }
@@ -111,13 +137,18 @@ fn retry_delay(failures: u32) -> Option<Duration> {
     (failures < MAX_FAILURES).then(|| Duration::from_millis(50 << failures))
 }
 
+struct Failure {
+    display: Display,
+    at: Instant,
+    count: u32,
+}
+
 /// Decides when the monitor should replace the window as the picture source.
 pub(super) struct Policy {
     target: Target,
     opengl: bool,
-    checked: Option<Instant>,
-    failures: u32,
-    failed_at: Option<Instant>,
+    next_probe: Option<Instant>,
+    failure: Option<Failure>,
 }
 
 impl Policy {
@@ -125,37 +156,67 @@ impl Policy {
         Self {
             target,
             opengl: false,
-            checked: None,
-            failures: 0,
-            failed_at: None,
+            next_probe: None,
+            failure: None,
         }
     }
 
-    pub fn wanted(&mut self) -> Option<(HMONITOR, RECT)> {
-        if unsafe { GetForegroundWindow() } != self.target.handle() {
-            self.failures = 0;
+    // Windowed and background games rarely need a new probe. Once we
+    // detect OpenGL, check focus and monitor coverage on every frame.
+    fn should_probe(&mut self, now: Instant) -> bool {
+        if self.opengl {
+            return true;
+        }
+        if self.next_probe.is_some_and(|at| at > now) {
+            return false;
+        }
+        self.next_probe = Some(now + Duration::from_millis(125));
+        true
+    }
+
+    pub fn wanted(&mut self) -> Option<Display> {
+        if !self.should_probe(Instant::now()) {
             return None;
         }
-        let monitor = covered(self.target.handle())?;
-        // A game can create its OpenGL context after its window.
-        if !self.opengl && self.checked.is_none_or(|at| at.elapsed() >= RECHECK) {
-            self.checked = Some(Instant::now());
+        if unsafe { GetForegroundWindow() } != self.target.handle() {
+            self.failure = None;
+            return None;
+        }
+        let display = fullscreen(self.target.handle())?;
+        if !self.opengl {
+            // Some games create their context after the window appears.
+            self.next_probe = Some(Instant::now() + RECHECK);
             self.opengl = nvidia_opengl(self.target.pid);
         }
-        let allowed = self
-            .failed_at
-            .is_none_or(|at| retry_delay(self.failures).is_some_and(|delay| at.elapsed() >= delay));
-        (self.opengl && allowed).then_some(monitor)
+        (self.opengl && self.allowed(display)).then_some(display)
+    }
+
+    fn allowed(&mut self, display: Display) -> bool {
+        let Some(previous) = &self.failure else {
+            return true;
+        };
+        if previous.display != display {
+            // An unsupported monitor on another GPU shouldn't prevent a
+            // direct move back to a working one.
+            self.failure = None;
+            return true;
+        }
+        retry_delay(previous.count).is_some_and(|delay| previous.at.elapsed() >= delay)
     }
 
     /// Go back to window capture. A game taking over the display often breaks
     /// duplication once, so only repeated failures wait longer or give up.
-    pub fn failed(&mut self) {
-        if self.failed_at.is_some_and(|at| at.elapsed() > PROVEN) {
-            self.failures = 0;
-        }
-        self.failures = self.failures.saturating_add(1);
-        self.failed_at = Some(Instant::now());
+    pub fn failed(&mut self, display: Display) {
+        let count = self
+            .failure
+            .as_ref()
+            .filter(|last| last.display == display && last.at.elapsed() <= PROVEN)
+            .map_or(1, |last| last.count.saturating_add(1));
+        self.failure = Some(Failure {
+            display,
+            count,
+            at: Instant::now(),
+        });
     }
 }
 
@@ -274,26 +335,26 @@ impl Canvas {
         })
     }
 
-    fn ready(&self, context: &ID3D11DeviceContext) -> bool {
+    fn ready(&self, context: &ID3D11DeviceContext) -> Result<bool> {
         // The bindings report "not yet" as success, so read the flag as well.
+        // acquire already flushed this query immediately after End.
         let mut done = BOOL(0);
         unsafe {
-            context
-                .GetData(
-                    &self.copied,
-                    Some((&raw mut done).cast()),
-                    size_of::<BOOL>() as u32,
-                    0,
-                )
-                .is_ok()
-                && done.as_bool()
+            context.GetData(
+                &self.copied,
+                Some((&raw mut done).cast()),
+                size_of::<BOOL>() as u32,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            )?;
         }
+        // A failed query must release the queue and resume window capture.
+        Ok(done.as_bool())
     }
 }
 
 pub(super) struct Monitor {
     target: Target,
-    area: RECT,
+    pub display: Display,
     output: IDXGIOutput,
     duplication: IDXGIOutputDuplication,
     context: ID3D11DeviceContext,
@@ -305,24 +366,24 @@ pub(super) struct Monitor {
     pointer: bool,
     cursor: Cursor,
     frequency: u64,
-    opened: Instant,
+    ready_after: u64,
 }
 
 impl Monitor {
     pub fn new(
         target: Target,
-        (monitor, area): (HMONITOR, RECT),
+        display: Display,
         encoder: &ID3D11Device,
         size: Size,
         fps: u32,
     ) -> Result<Self> {
         unsafe {
             let adapter = encoder.cast::<IDXGIDevice>()?.GetAdapter()?;
-            let device = graphics::device(Some(&adapter))?;
             let output = (0..)
                 .map_while(|index| adapter.EnumOutputs(index).ok())
-                .find(|output| output.GetDesc().is_ok_and(|desc| desc.Monitor == monitor))
-                .context("Another GPU drives this monitor")?;
+                .find(|output| output.GetDesc().is_ok_and(|desc| display.matches(&desc)))
+                .context("The selected monitor is unavailable on the encoder's GPU")?;
+            let device = graphics::device(Some(&adapter))?;
             let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?;
             let mode = duplication.GetDesc();
             ensure!(
@@ -337,7 +398,7 @@ impl Monitor {
             QueryPerformanceFrequency(&mut frequency)?;
             Ok(Self {
                 target,
-                area,
+                display,
                 output,
                 duplication,
                 context: device.GetImmediateContext()?,
@@ -349,9 +410,22 @@ impl Monitor {
                 pointer: false,
                 cursor: Cursor::default(),
                 frequency: frequency.try_into().context("Invalid clock frequency")?,
-                opened: Instant::now(),
+                ready_after: super::now() + SETTLE,
             })
         }
+    }
+
+    /// Selection happens before the vblank wait. Recheck before copying and
+    /// again before publishing a queued texture, even on a DXGI timeout.
+    fn check_display(&self) -> Result<()> {
+        let hwnd = self.target.handle();
+        ensure!(
+            unsafe { GetForegroundWindow() } == hwnd
+                && self.target.alive()
+                && self.display.still_covered(fullscreen(hwnd)),
+            "The game no longer covers the captured monitor"
+        );
+        Ok(())
     }
 
     /// The next finished picture and its time in 100 ns units. An error means
@@ -367,9 +441,10 @@ impl Monitor {
             return Ok(None);
         };
         let canvas = &self.canvases[index];
-        if !canvas.ready(&self.context) {
+        if !canvas.ready(&self.context)? {
             return Ok(None);
         }
+        self.check_display()?;
         self.pending.pop_front();
         Ok(Some((canvas.shared.clone(), qpc)))
     }
@@ -394,7 +469,7 @@ impl Monitor {
         let canvas = &self.canvases[self.next_canvas];
         if self.pointer {
             // A missing mouse is better than a missing recording.
-            let _ = self.cursor.draw(&canvas.surface, self.area);
+            let _ = self.cursor.draw(&canvas.surface, self.display.area);
         }
         unsafe {
             self.context.End(&canvas.copied);
@@ -419,14 +494,15 @@ impl Monitor {
             return Ok(None);
         }
         let qpc = qpc_ticks(info.LastPresentTime as u64, self.frequency);
-        // Never keep a picture taken while something else was in front.
+        // Compare presentation times. An old desktop picture can arrive
+        // after the settling interval if the GPU was busy.
         if self.pending.len() + 1 == self.canvases.len()
-            || self.opened.elapsed() < SETTLE
-            || covered(self.target.handle()).is_none()
+            || qpc < self.ready_after
             || !cadence.accept(qpc)
         {
             return Ok(None);
         }
+        self.check_display()?;
         let image: ID3D11Texture2D = resource.context("Missing monitor picture")?.cast()?;
         let canvas = &self.canvases[self.next_canvas];
         unsafe { self.context.CopyResource(&canvas.surface, &image) };
@@ -438,6 +514,83 @@ impl Monitor {
 mod tests {
     use super::*;
     use crate::{EncoderSettings, timing::Format};
+
+    fn display(id: usize, left: i32) -> Display {
+        Display {
+            monitor: HMONITOR(std::ptr::without_provenance_mut(id)),
+            area: RECT {
+                left,
+                top: 0,
+                right: left + 1920,
+                bottom: 1080,
+            },
+        }
+    }
+
+    #[test]
+    fn skip_idle_geometry_probes_but_always_recheck_an_opengl_game() {
+        let mut policy = Policy::new(Target { hwnd: 1, pid: 1 });
+        let now = Instant::now();
+        assert!(policy.should_probe(now));
+        assert!(!policy.should_probe(now + Duration::from_millis(16)));
+        assert!(policy.should_probe(now + Duration::from_millis(125)));
+        policy.next_probe = Some(now + RECHECK);
+        assert!(!policy.should_probe(now + Duration::from_millis(250)));
+        policy.opengl = true;
+        assert!(policy.should_probe(now + Duration::from_millis(251)));
+        assert!(policy.should_probe(now + Duration::from_millis(252)));
+    }
+
+    #[test]
+    fn a_focused_game_can_jump_directly_to_a_same_size_monitor() {
+        let first = display(1, 0);
+        let second = display(2, -1920);
+        let size = Size {
+            width: 1920,
+            height: 1080,
+        };
+        assert!(first.fits(size) && second.fits(size));
+        assert!(!second.fits(Size {
+            width: 2560,
+            height: 1440
+        }));
+        assert!(first.still_covered(Some(first)));
+        // No intervening focus loss for the source or queued frame to notice.
+        assert!(!first.still_covered(Some(second)));
+        assert!(!first.still_covered(Some(display(1, -1920))));
+        assert!(!first.still_covered(Some(display(2, 0))));
+        assert!(!first.still_covered(None));
+        assert!(second.still_covered(Some(second)));
+    }
+
+    #[test]
+    fn a_monitor_on_another_gpu_cannot_disable_duplication_on_return() {
+        let mut policy = Policy::new(Target { hwnd: 1, pid: 1 });
+        let other = display(1, 0);
+        let game = display(2, -1920);
+        for _ in 0..MAX_FAILURES {
+            policy.failed(other);
+        }
+        assert!(!policy.allowed(other));
+        assert!(policy.allowed(game));
+        assert!(policy.failure.is_none());
+    }
+
+    #[test]
+    fn only_an_attached_output_at_the_selected_bounds_can_be_duplicated() {
+        let selected = display(1, -1920);
+        let mut desc = DXGI_OUTPUT_DESC {
+            AttachedToDesktop: true.into(),
+            Monitor: selected.monitor,
+            DesktopCoordinates: selected.area,
+            ..Default::default()
+        };
+        assert!(selected.matches(&desc));
+        assert!(!display(2, -1920).matches(&desc));
+        assert!(!display(1, 0).matches(&desc));
+        desc.AttachedToDesktop = false.into();
+        assert!(!selected.matches(&desc));
+    }
 
     /// Pixels that aren't black, read back from the GPU.
     fn lit(device: &ID3D11Device, picture: &ID3D11Texture2D, size: Size) -> Result<usize> {

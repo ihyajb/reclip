@@ -14,7 +14,13 @@ use gpui::{Bounds, Context, Div, canvas, div, fill, point, prelude::*, px, rgb, 
 use reclip_core::library::Clip;
 use reclip_media::{Info, TrackMix, waveform};
 
-use crate::{Gallery, editor::Editor, theme::*, timeline::View};
+use crate::{
+    Gallery,
+    editor::Editor,
+    preview_cache::{self, Cache},
+    theme::*,
+    timeline::View,
+};
 
 // Up to 4 KiB of peaks for a replay and 64 KiB for a long recording.
 const LIMIT: usize = 24;
@@ -41,6 +47,7 @@ impl Drop for Running {
 #[derive(Default)]
 pub(super) struct Waveforms {
     pub hidden: bool,
+    cache: Cache,
     wanted: Option<(Key, Info)>,
     active: Option<Running>,
     // A failed read is retried only on explicit refresh.
@@ -48,6 +55,13 @@ pub(super) struct Waveforms {
 }
 
 impl Waveforms {
+    pub fn new(cache: Cache) -> Self {
+        Self {
+            cache,
+            ..Self::default()
+        }
+    }
+
     pub fn retain_clips(&mut self, files: &[Clip]) {
         self.recent.retain(|(key, _)| files.contains(&key.clip));
     }
@@ -116,7 +130,8 @@ impl Waveforms {
         let Some((key, info)) = self.next_job() else {
             return;
         };
-        let path = key.clip.path.clone();
+        let cache = self.cache.clone();
+        let clip = key.clip.clone();
         let mix = key.mix;
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
@@ -127,9 +142,18 @@ impl Waveforms {
         let result = thread::Builder::new()
             .name("clip-waveform".into())
             .spawn(move || {
-                let data = waveform(&path, &info, mix, || stopped.load(Ordering::Relaxed))
-                    .ok()
-                    .flatten()
+                preview_cache::lower_priority();
+                let entry = cache.entry(&clip);
+                let cancelled = || stopped.load(Ordering::Relaxed);
+                let data = entry
+                    .peaks(info.duration_ms, mix)
+                    .or_else(|| {
+                        let peaks = waveform(&clip.path, &info, mix, cancelled).ok()??;
+                        if !cancelled() {
+                            entry.save_peaks(info.duration_ms, mix, &peaks);
+                        }
+                        Some(peaks)
+                    })
                     .map(Peaks::from);
                 drop(guard);
                 let _ = tx.try_send(data);

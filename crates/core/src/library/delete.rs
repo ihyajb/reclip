@@ -74,7 +74,9 @@ impl DeleteTarget {
     /// Run only after the user confirms and our media readers have closed.
     pub fn delete_permanently(self) -> io::Result<()> {
         check(&self.clip, &self.folder)?;
-        self.remove()
+        self.remove()?;
+        super::previews::discard(&self.clip);
+        Ok(())
     }
 
     #[cfg(windows)]

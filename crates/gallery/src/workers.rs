@@ -5,7 +5,7 @@ use std::{
     io::{self, BufRead, Write},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -14,11 +14,17 @@ use std::{
 use async_channel::{Receiver, Sender, bounded};
 use gpui::{App, RenderImage};
 use reclip_core::{Command, Snapshot, library::Clip};
-use reclip_media::{ExportControl, ExportOptions, ExportProgress, Frame, ThumbnailReader, card};
+use reclip_media::{ExportControl, ExportOptions, ExportProgress, Frame, ThumbnailReader};
 
-use crate::timeline::View;
+use crate::{
+    preview_cache::{self, CARD_WIDTH, CELL_WIDTH, Cache, Sheet},
+    timeline::View,
+};
 
-pub const CELLS: u64 = 12;
+pub const CELLS: u64 = preview_cache::CELLS as u64;
+// Show the start, middle and end first. Every cell still gets its own seek,
+// and stays at its actual timestamp even if an earlier read fails.
+const ORDER: [usize; CELLS as usize] = [0, 6, 11, 3, 9, 1, 4, 7, 10, 2, 5, 8];
 pub type Picture = Arc<RenderImage>;
 
 pub enum Update {
@@ -91,12 +97,14 @@ pub enum Request {
     Card(Clip),
     /// Pictures along the part of the clip that the timeline shows.
     Strip(Clip, View),
+    /// Only for the newest save, after all visible work is done.
+    Warm(Clip),
 }
 
 impl Request {
     pub fn clip(&self) -> &Clip {
         match self {
-            Self::Card(clip) | Self::Strip(clip, _) => clip,
+            Self::Card(clip) | Self::Strip(clip, _) | Self::Warm(clip) => clip,
         }
     }
 }
@@ -107,6 +115,9 @@ fn cell_time(view: View, slot: usize) -> u64 {
 
 struct Job {
     request: Request,
+    // A background save can become the visible timeline without reopening
+    // the reader or throwing away the seeks already completed.
+    promoted: OnceLock<Request>,
     cancelled: AtomicBool,
 }
 
@@ -114,6 +125,7 @@ impl Job {
     fn new(request: Request) -> Self {
         Self {
             request,
+            promoted: OnceLock::new(),
             cancelled: AtomicBool::new(false),
         }
     }
@@ -122,39 +134,142 @@ impl Job {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    fn decode(&self, post: &Sender<Response>) -> Option<(Picture, u64)> {
+    fn current(&self) -> &Request {
+        self.promoted.get().unwrap_or(&self.request)
+    }
+
+    fn poster(&self) -> Option<(Frame, u64)> {
+        let reader = ThumbnailReader::pictures_only(&self.request.clip().path, CARD_WIDTH).ok()?;
+        Some((reader.poster().ok()?, reader.duration_ms()))
+    }
+
+    fn run(&self, post: &Sender<Response>, cache: &Cache) -> bool {
         if self.cancelled() {
-            return None;
+            return post.send_blocking(Response::Finished(None)).is_ok();
         }
-        match &self.request {
-            Request::Card(clip) => {
-                let (info, mut image) = card(&clip.path, 416).ok()?;
-                // Backends reading from a pipe can over-allocate. Keep the
-                // retained allocation at the pixel size charged to the cache.
-                image.bgra.shrink_to_fit();
-                Some((picture(image)?, info.duration_ms))
+        let entry = cache.entry(self.request.clip());
+        if let Request::Card(_) = self.request {
+            let mut write = None;
+            let result = entry
+                .card()
+                .or_else(|| {
+                    let (image, duration) = self.poster()?;
+                    if entry.enabled() && !self.cancelled() {
+                        write = Sheet::card(&image).map(|sheet| (sheet, duration));
+                    }
+                    Some((image, duration))
+                })
+                .and_then(|(mut image, duration)| {
+                    // A pipe can over-allocate. Only retain the pixel bytes in RAM.
+                    image.bgra.shrink_to_fit();
+                    Some((picture(image)?, duration))
+                });
+            // The reader is closed. Show a cold card before compressing it,
+            // enumerating an existing cache or doing any disk writes.
+            if post.send_blocking(Response::Finished(result)).is_err() {
+                return false;
             }
-            Request::Strip(clip, view) => {
-                let reader = ThumbnailReader::open(&clip.path, 176).ok()?;
-                self.fill(*view, |ms| reader.frame(ms).ok().and_then(picture), post);
-                None
+            if let Some((sheet, duration)) = write {
+                entry.save_poster(sheet, duration);
+            }
+        } else {
+            self.timeline(post, entry);
+            if post.send_blocking(Response::Finished(None)).is_err() {
+                return false;
             }
         }
+        true
+    }
+
+    fn timeline(&self, post: &Sender<Response>, entry: preview_cache::Entry<'_>) -> Option<()> {
+        let clip = self.request.clip();
+        let (view, warm) = match &self.request {
+            Request::Card(_) => unreachable!(),
+            Request::Strip(_, view) => {
+                if view.from == 0
+                    && let Some(cells) = entry.strip(view.to)
+                {
+                    let images = cells.into_iter().map(picture).collect::<Option<Vec<_>>>()?;
+                    let _ = post.send_blocking(Response::Strip(images));
+                    return None;
+                }
+                (*view, false)
+            }
+            Request::Warm(_) => {
+                if !entry.enabled() {
+                    return None;
+                }
+                let duration = entry.saved_duration().or_else(|| {
+                    let (image, ms) = self.poster()?;
+                    (!self.cancelled() && entry.save_card(&image, ms)).then_some(ms)
+                })?;
+                if self.cancelled() || entry.has_strip(duration) {
+                    return None;
+                }
+                (View::whole(duration), true)
+            }
+        };
+
+        let reader = ThumbnailReader::pictures_only(&clip.path, CELL_WIDTH).ok()?;
+        let whole = view == View::whole(reader.duration_ms()) && entry.enabled();
+        let mut sheet: Option<Sheet> = None;
+        let mut visible = !warm;
+        self.fill(
+            view,
+            |index, ms| {
+                if warm && !entry.enabled() {
+                    return None;
+                }
+                let frame = reader.frame(ms).ok()?;
+                if !visible && self.promoted.get().is_some() {
+                    visible = true;
+                    if let Some(partial) = &sheet {
+                        for (slot, ready) in partial.frames() {
+                            if self.cancelled()
+                                || post
+                                    .send_blocking(Response::Cell(slot, picture(ready)?))
+                                    .is_err()
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                if whole {
+                    if let Some(s) = &mut sheet {
+                        s.put(index, &frame);
+                    } else {
+                        sheet = Sheet::start(index, &frame);
+                    }
+                }
+                // Background work uses this same decoder without creating
+                // GPUI images or causing per-frame redraws.
+                if visible { picture(frame) } else { None }
+            },
+            post,
+        );
+        drop(reader);
+        if !self.cancelled()
+            && let Some(sheet) = sheet
+        {
+            entry.save_strip(sheet, view.to);
+        }
+        None
     }
 
     fn fill(
         &self,
         view: View,
-        mut frame: impl FnMut(u64) -> Option<Picture>,
+        mut frame: impl FnMut(usize, u64) -> Option<Picture>,
         post: &Sender<Response>,
     ) {
-        for index in 0..CELLS as usize {
+        for index in ORDER {
             if self.cancelled() {
                 break;
             }
             // Leave a gap on a failed seek. Later frames still belong at
             // their original time, even when some earlier cells are empty.
-            if let Some(image) = frame(cell_time(view, index))
+            if let Some(image) = frame(index, cell_time(view, index))
                 && post.send_blocking(Response::Cell(index, image)).is_err()
             {
                 break;
@@ -167,6 +282,8 @@ impl Job {
 // reader drops, so rename/delete can wait for the file to be released.
 pub enum Response {
     Cell(usize, Picture),
+    /// An entire cache hit needs only one redraw.
+    Strip(Vec<Picture>),
     Finished(Option<(Picture, u64)>),
 }
 
@@ -202,11 +319,17 @@ impl CachedCard {
 /// time prevents scrolling from queuing stale files or duplicate work.
 pub struct Previews {
     wanted: Vec<Request>,
+    pub disk: Cache,
+    saved: Option<PathBuf>,
+    warm: Option<Clip>,
+    idle: bool,
+    foreground: bool,
     cache: HashMap<OsString, CachedCard>,
     view: u64,
     completed_strip: Option<Request>,
     active: Option<Arc<Job>>,
     strip_frames: Vec<Option<Picture>>,
+    previous: Option<(Clip, View, Vec<Option<Picture>>)>,
     on_finish: Option<Sender<()>>,
     visible: bool,
     searching: bool,
@@ -216,29 +339,42 @@ pub struct Previews {
 
 impl Previews {
     pub fn start() -> io::Result<Self> {
+        Self::with_cache(Cache::local())
+    }
+
+    fn with_cache(cache: Cache) -> io::Result<Self> {
+        let disk = cache.clone();
         let (requests, queue) = bounded::<Arc<Job>>(1);
         let (post, results) = bounded(1);
         thread::Builder::new()
             .name("clip-thumbnails".into())
             .spawn(move || {
+                preview_cache::lower_priority();
                 while let Ok(job) = queue.recv_blocking() {
-                    let card = job.decode(&post);
-                    if post.send_blocking(Response::Finished(card)).is_err() {
+                    if !job.run(&post, &disk) {
                         return;
                     }
                 }
             })?;
-        Ok(Self::new(requests, results))
+        let mut previews = Self::new(requests, results);
+        previews.disk = cache;
+        Ok(previews)
     }
 
     fn new(requests: Sender<Arc<Job>>, results: Receiver<Response>) -> Self {
         Self {
             wanted: vec![],
+            disk: Cache::default(),
+            saved: None,
+            warm: None,
+            idle: false,
+            foreground: true,
             cache: HashMap::new(),
             view: 0,
             completed_strip: None,
             active: None,
             strip_frames: vec![],
+            previous: None,
             on_finish: None,
             visible: true,
             searching: false,
@@ -247,13 +383,42 @@ impl Previews {
         }
     }
 
-    pub fn request(&mut self, wanted: Vec<Request>, cx: &mut App) {
+    pub fn after_save(&mut self, path: PathBuf) {
+        if self.disk.limit() != 0 {
+            if let Some(active) = &self.active
+                && let Request::Warm(clip) = active.current()
+                && clip.path != path
+            {
+                active.cancelled.store(true, Ordering::Relaxed);
+            }
+            self.saved = Some(path);
+        }
+    }
+
+    pub fn cancel_cache_writes(&mut self) {
+        self.saved = None;
+        self.warm = None;
+        // Called from the full-page Settings view. Cancel even a queued
+        // card that hasn't had a chance to read the old cache generation.
+        if let Some(active) = &self.active {
+            active.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn request(&mut self, wanted: Vec<Request>, idle: bool, cx: &mut App) {
+        self.idle = idle;
         self.update_wanted(wanted, |image| cx.drop_image(image, None));
     }
 
     /// Match the unfiltered scan once. Keep the lookup proportional to the
     /// thumbnail set, not to the number of files in the user's folder.
     pub fn retain_clips(&mut self, files: &[Clip], cx: &mut App) {
+        if self.warm.as_ref().is_some_and(|clip| !files.contains(clip)) {
+            self.warm = None;
+        }
+        if let Some(path) = self.saved.take() {
+            self.warm = files.iter().find(|clip| clip.path == path).cloned();
+        }
         self.prune(files, |image| cx.drop_image(image, None));
     }
 
@@ -327,6 +492,7 @@ impl Previews {
 
     fn update_wanted(&mut self, wanted: Vec<Request>, mut drop_image: impl FnMut(Picture)) {
         if self.wanted == wanted {
+            self.schedule();
             return;
         }
         self.view = self.view.wrapping_add(1);
@@ -357,17 +523,46 @@ impl Previews {
         self.schedule();
     }
 
-    fn release_old_strip(&mut self, drop_image: impl FnMut(Picture)) {
+    fn drop_previous(&mut self, mut drop_image: impl FnMut(Picture)) {
+        if let Some((_, _, images)) = self.previous.take() {
+            images.into_iter().flatten().for_each(&mut drop_image);
+        }
+    }
+
+    fn release_old_strip(&mut self, mut drop_image: impl FnMut(Picture)) {
+        let next = self.wanted.iter().find_map(|r| match r {
+            Request::Strip(clip, view) => Some((clip.clone(), *view)),
+            _ => None,
+        });
+        let overlaps = |old: &Clip, old_view: View| {
+            next.as_ref().is_some_and(|(clip, view)| {
+                clip == old && view.from < old_view.to && old_view.from < view.to
+            })
+        };
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|(clip, view, _)| !overlaps(clip, *view))
+        {
+            self.drop_previous(&mut drop_image);
+        }
         if self
             .completed_strip
             .as_ref()
             .is_some_and(|r| !self.wanted.contains(r))
         {
-            self.clear_strip(drop_image);
+            if let Some(Request::Strip(clip, view)) = self.completed_strip.take()
+                && overlaps(&clip, view)
+            {
+                self.drop_previous(&mut drop_image);
+                self.previous = Some((clip, view, std::mem::take(&mut self.strip_frames)));
+            } else {
+                self.clear_strip(drop_image);
+            }
         } else if self
             .active
             .as_ref()
-            .is_some_and(|job| !self.wanted.contains(&job.request))
+            .is_some_and(|job| !self.wanted.contains(job.current()))
         {
             self.cancel_strip(drop_image);
         }
@@ -380,7 +575,7 @@ impl Previews {
 
     fn cancel_strip(&mut self, drop_image: impl FnMut(Picture)) {
         if let Some(job) = &self.active
-            && matches!(job.request, Request::Strip(..))
+            && matches!(job.current(), Request::Strip(..))
         {
             job.cancelled.store(true, Ordering::Relaxed);
             self.clear_strip(drop_image);
@@ -396,6 +591,13 @@ impl Previews {
         self.schedule();
     }
 
+    /// A visible second monitor may still show the library during gameplay.
+    /// Leave requested cards alone, but save speculative seeks for later.
+    pub fn set_foreground(&mut self, foreground: bool) {
+        self.foreground = foreground;
+        self.schedule();
+    }
+
     // Keep matching cards warm as the query changes. Wait for a short
     // pause in typing before sending new work to the decoder.
     pub fn set_searching(&mut self, searching: bool) {
@@ -404,21 +606,54 @@ impl Previews {
     }
 
     fn schedule(&mut self) {
-        if self.visible
-            && !self.searching
-            && self.active.is_none()
-            && let Some(request) = self.wanted.iter().find(|item| match item {
-                Request::Card(clip) => self.entry(clip).is_none(),
-                Request::Strip(..) => self.completed_strip.as_ref() != Some(*item),
-            })
-        {
-            let job = Arc::new(Job::new(request.clone()));
-            if self.requests.try_send(job.clone()).is_ok() {
-                if matches!(request, Request::Strip(..)) {
+        let pending = self.wanted.iter().find(|item| match item {
+            Request::Card(clip) => self.entry(clip).is_none(),
+            Request::Strip(..) => self.completed_strip.as_ref() != Some(*item),
+            Request::Warm(_) => false,
+        });
+        let ready = self.visible && !self.searching;
+        let warm = ready
+            && self.idle
+            && self.foreground
+            && !self.wanted.is_empty()
+            && self.disk.limit() != 0
+            && pending.is_none();
+        if let Some(active) = &self.active {
+            if let Request::Warm(clip) = active.current()
+                && !warm
+                && !active.cancelled()
+            {
+                if ready
+                    && let Some(request @ Request::Strip(target, view)) = pending
+                    && clip == target
+                    && self
+                        .card(clip)
+                        .is_some_and(|(_, ms)| *view == View::whole(ms))
+                {
                     self.strip_frames.resize(CELLS as usize, None);
+                    active.promoted.get_or_init(|| request.clone());
+                    return;
                 }
-                self.active = Some(job);
+                active.cancelled.store(true, Ordering::Relaxed);
             }
+            return;
+        }
+        if !ready {
+            return;
+        }
+        let request = if let Some(request) = pending {
+            request.clone()
+        } else if warm && let Some(clip) = self.warm.take() {
+            Request::Warm(clip)
+        } else {
+            return;
+        };
+        let job = Arc::new(Job::new(request));
+        if self.requests.try_send(job.clone()).is_ok() {
+            if matches!(job.request, Request::Strip(..)) {
+                self.strip_frames.resize(CELLS as usize, None);
+            }
+            self.active = Some(job);
         }
     }
 
@@ -438,15 +673,29 @@ impl Previews {
                     *slot = Some(image);
                 }
             }
+            Response::Strip(images) => {
+                if images.len() == self.strip_frames.len() {
+                    self.strip_frames = images.into_iter().map(Some).collect();
+                }
+            }
             Response::Finished(card) => {
                 self.on_finish = None;
                 if let Some(job) = self.active.take()
                     && !job.cancelled()
                 {
-                    let visible = self.wanted.contains(&job.request);
-                    match &job.request {
+                    let visible = self.wanted.contains(job.current());
+                    match job.current() {
+                        // The editor may have opened just after the last
+                        // seek, or an existing disk hit. Read that sheet.
+                        Request::Strip(..)
+                            if job.promoted.get().is_some()
+                                && self.strip_frames.iter().all(Option::is_none) => {}
                         Request::Strip(..) if visible => {
-                            self.completed_strip = Some(job.request.clone());
+                            self.completed_strip = Some(job.current().clone());
+                            self.drop_previous(&mut drop_image);
+                            if self.warm.as_ref() == Some(job.request.clip()) {
+                                self.warm = None;
+                            }
                         }
                         Request::Card(clip) if visible || card.is_some() => {
                             // A filter may hide a card while its one pending
@@ -493,13 +742,20 @@ impl Previews {
         &self.strip_frames
     }
 
+    /// Show the last view at its true times until the new cells replace it.
+    pub fn previous_strip(&self) -> Option<(View, &[Option<Picture>])> {
+        self.previous
+            .as_ref()
+            .map(|(_, view, images)| (*view, images.as_slice()))
+    }
+
     /// The times those pictures cover. The timeline may have moved since.
     pub fn strip_view(&self) -> Option<View> {
         let wanted = self.wanted.iter();
         wanted
             .filter_map(|request| match request {
                 Request::Strip(_, view) => Some(*view),
-                Request::Card(_) => None,
+                _ => None,
             })
             .next()
     }
@@ -776,14 +1032,16 @@ mod tests {
         let mut times = Vec::new();
         job.fill(
             View::whole(30_920),
-            |ms| {
+            |index, ms| {
                 times.push(ms);
                 // A stationary scene is allowed. Only one cell fails to decode.
-                (times.len() != 3).then(|| tiny(if times.len() < 6 { 10 } else { 20 }))
+                (index != 2).then(|| tiny(if index < 5 { 10 } else { 20 }))
             },
             &send,
         );
         assert_eq!(times.len(), 12);
+        assert_eq!(times[2], 29_631);
+        times.sort_unstable();
         assert_eq!(times[0], 1_288);
         assert_eq!(times[11], 29_631);
         assert!(times.windows(2).all(|ms| ms[1] > ms[0]));
@@ -820,7 +1078,7 @@ mod tests {
         let mut read = 0;
         job.fill(
             View::whole(30_920),
-            |_| {
+            |_, _| {
                 read += 1;
                 if read == 2 {
                     previews.accept(frames.try_recv().unwrap(), drop);
@@ -846,6 +1104,237 @@ mod tests {
         assert!(queue.is_empty());
         previews.set_visible(true, drop);
         assert_eq!(queue.try_recv().unwrap().request, strip("new"));
+    }
+
+    #[test]
+    fn cached_clips_need_no_media_decoder_and_keep_their_cells_in_order() {
+        let folder = tempfile::tempdir().unwrap();
+        // This cannot be opened as a video. A hit must use only its file identity.
+        std::fs::write(folder.path().join("a.mp4"), b"fixture").unwrap();
+        let clip = reclip_core::library::scan(folder.path())
+            .unwrap()
+            .pop()
+            .unwrap();
+        let dir = folder.path().join("previews");
+        let frame = |index: usize| Frame {
+            width: 16,
+            height: 8,
+            bgra: [index as u8 * 20, 120, 210, 255].repeat(16 * 8),
+        };
+        {
+            let cache = Cache::at(dir.clone());
+            let entry = cache.entry(&clip);
+            entry.save_card(&frame(6), 30_000);
+            let mut strip = Sheet::start(0, &frame(0)).unwrap();
+            for index in ORDER.into_iter().skip(1) {
+                strip.put(index, &frame(index));
+            }
+            entry.save_strip(strip, 30_000);
+        }
+        let cache = Cache::at(dir);
+        let (send, results) = bounded(12);
+        let job = Job::new(Request::Card(clip.clone()));
+        assert!(job.run(&send, &cache));
+        assert!(matches!(
+            results.try_recv(),
+            Ok(Response::Finished(Some((_, 30_000))))
+        ));
+        let job = Job::new(Request::Strip(clip.clone(), View::whole(30_000)));
+        assert!(job.run(&send, &cache));
+        let Response::Strip(cells) = results.try_recv().unwrap() else {
+            panic!("expected one strip");
+        };
+        assert_eq!(cells.len(), CELLS as usize);
+        for (i, cell) in cells.iter().enumerate() {
+            assert!(cell.as_bytes(0).unwrap()[0].abs_diff(i as u8 * 20) < 6);
+        }
+        assert!(matches!(results.try_recv(), Ok(Response::Finished(None))));
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn a_zoom_keeps_the_old_time_axis_until_replacement_and_never_across_clips() {
+        let (mut p, queue) = previews();
+        let original = strip("first");
+        let clip = original.clip().clone();
+        p.update_wanted(vec![original.clone()], drop);
+        queue.try_recv().unwrap();
+        p.accept(Response::Strip(vec![tiny(5); 12]), drop);
+        p.accept(Response::Finished(None), drop);
+        let zoom = Request::Strip(
+            clip,
+            View {
+                from: 5_000,
+                to: 15_000,
+            },
+        );
+        p.update_wanted(vec![zoom], drop);
+        queue.try_recv().unwrap();
+        assert_eq!(p.previous_strip().unwrap().0, View::whole(30_920));
+        p.accept(Response::Cell(0, tiny(7)), drop);
+        assert_eq!(p.previous_strip().unwrap().1.len(), 12);
+        let mut releases = 0;
+        p.accept(Response::Finished(None), |_| releases += 1);
+        assert_eq!(releases, 12);
+        assert!(p.previous_strip().is_none());
+        p.update_wanted(vec![original], drop);
+        queue.try_recv().unwrap();
+        assert!(p.previous_strip().is_some());
+        p.update_wanted(vec![strip("other")], drop);
+        assert!(p.previous_strip().is_none());
+        p.accept(Response::Strip(vec![tiny(2); 12]), drop);
+        p.accept(Response::Finished(None), drop);
+        assert!(p.strip().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn newest_save_waits_for_visible_cards_and_yields_to_the_editor() {
+        let (mut p, queue) = previews();
+        let folder = tempfile::tempdir().unwrap();
+        p.disk = Cache::at(folder.path().into());
+        let card = request("save");
+        p.warm = Some(card.clip().clone());
+        p.idle = true;
+        p.set_foreground(false);
+        p.update_wanted(vec![card.clone()], drop);
+        assert_eq!(queue.try_recv().unwrap().request, card);
+        p.accept(Response::Finished(Some((tiny(2), 30_920))), drop);
+        assert!(queue.is_empty());
+        p.set_foreground(true);
+        let warm = queue.try_recv().unwrap();
+        assert_eq!(warm.request, Request::Warm(card.clip().clone()));
+        p.update_wanted(vec![strip("other")], drop);
+        assert!(warm.cancelled());
+        assert!(queue.is_empty());
+        p.accept(Response::Finished(None), drop);
+        assert_eq!(queue.try_recv().unwrap().request, strip("other"));
+    }
+
+    #[test]
+    fn opening_the_current_save_reuses_its_work_but_zoom_and_clear_cancel_it() {
+        let folder = tempfile::tempdir().unwrap();
+        for zoom in [false, true] {
+            let (mut p, queue) = previews();
+            p.disk = Cache::at(folder.path().into());
+            let card = request("save");
+            p.warm = Some(card.clip().clone());
+            p.idle = true;
+            p.update_wanted(vec![card.clone()], drop);
+            queue.try_recv().unwrap();
+            p.accept(Response::Finished(Some((tiny(2), 30_920))), drop);
+            let warm = queue.try_recv().unwrap();
+            p.idle = false;
+            p.update_wanted(vec![strip("save"), card.clone()], drop);
+            assert!(!warm.cancelled() && queue.is_empty());
+            assert_eq!(warm.current(), &strip("save"));
+            p.accept(Response::Cell(6, tiny(3)), drop);
+            assert!(p.strip()[6].is_some());
+            if zoom {
+                let view = View { from: 0, to: 4110 };
+                p.update_wanted(vec![Request::Strip(card.clip().clone(), view)], drop);
+            } else {
+                p.after_save(card.clip().path.clone());
+                p.set_visible(false, drop);
+                p.cancel_cache_writes();
+                assert!(p.saved.is_none() && p.warm.is_none());
+            }
+            assert!(warm.cancelled());
+            assert!(p.strip().is_empty());
+        }
+    }
+
+    #[test]
+    fn opening_a_save_at_the_last_seek_reads_the_sheet_only_if_no_cells_arrived() {
+        let folder = tempfile::tempdir().unwrap();
+        for arrived in [false, true] {
+            let (mut p, queue) = previews();
+            p.disk = Cache::at(folder.path().into());
+            let card = request("save");
+            p.warm = Some(card.clip().clone());
+            p.idle = true;
+            p.update_wanted(vec![card], drop);
+            queue.try_recv().unwrap();
+            p.accept(Response::Finished(Some((tiny(2), 30_920))), drop);
+            let warm = queue.try_recv().unwrap();
+            p.idle = false;
+            p.update_wanted(vec![strip("save")], drop);
+            assert_eq!(warm.current(), &strip("save"));
+            if arrived {
+                for i in ORDER {
+                    p.accept(Response::Cell(i, tiny(i as u8)), drop);
+                }
+            }
+            p.accept(Response::Finished(None), drop);
+            if arrived {
+                assert!(queue.is_empty());
+                assert_eq!(p.completed_strip, Some(strip("save")));
+            } else {
+                assert_eq!(queue.try_recv().unwrap().request, strip("save"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs FFmpeg with libx264 and the platform's video APIs"]
+    fn a_real_saved_replay_warms_all_twelve_cells_without_posting_pixels() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("twelve shades.mp4");
+        // One keyframe and a different shade each second. The worker seeks
+        // out of order, then we reopen its sheet with a fresh cache.
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "nullsrc=s=160x90:r=24,geq=lum='24+16*floor(N/24)':cb=128:cr=128",
+                    "-frames:v",
+                    "288",
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "2",
+                    "-g",
+                    "400",
+                    "-sc_threshold",
+                    "0",
+                    "-bf",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let clip = reclip_core::library::scan(temporary.path())
+            .unwrap()
+            .pop()
+            .unwrap();
+        let dir = temporary.path().join("cache");
+        let (send, results) = bounded(16);
+        let warm = Job::new(Request::Warm(clip.clone()));
+        assert!(warm.run(&send, &Cache::at(dir.clone())));
+        assert!(matches!(results.try_recv(), Ok(Response::Finished(None))));
+        assert!(results.is_empty());
+        let cache = Cache::at(dir);
+        let entry = cache.entry(&clip);
+        let (_, ms) = entry.card().unwrap();
+        assert!(ms.abs_diff(12_000) < 100);
+        let cells = entry.strip(ms).unwrap();
+        for (index, cell) in cells.iter().enumerate() {
+            let center = ((cell.height / 2) * cell.width + cell.width / 2) as usize * 4;
+            let luma = cell.bgra[center + 1];
+            let expected = ((8 + index * 16) * 255 / 219) as u8;
+            assert!(
+                luma.abs_diff(expected) <= 7,
+                "cell {index} was {luma}, expected {expected}"
+            );
+        }
     }
 
     #[test]

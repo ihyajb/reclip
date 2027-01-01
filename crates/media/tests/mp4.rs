@@ -143,6 +143,61 @@ fn all_twelve_timeline_cells_seek_independently_between_keyframes() -> Result<()
     Ok(())
 }
 
+#[cfg(not(windows))]
+#[test]
+#[ignore = "needs FFmpeg with libx264"]
+fn picture_only_seeks_preserve_the_burst_after_a_long_still() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Late action.mp4");
+    // Hold the first picture for 29 seconds, then show 15 distinct grey
+    // frames at 14 fps. The average frame period exceeds the entire burst.
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=160x90:r=14,geq=lum='24+12*N':cb=128:cr=128,setpts='if(eq(N,0),0,406+N)'",
+            "-frames:v",
+            "16",
+            "-fps_mode",
+            "vfr",
+            "-threads",
+            "1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "32",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&path)
+        .status()?;
+    ensure!(
+        status.success(),
+        "Failed to generate sparse timeline fixture"
+    );
+    let reader = reclip_media::ThumbnailReader::pictures_only(&path, 176)?;
+    let check = |frame: Frame, index: u64| {
+        let expected = ((8 + 12 * index) * 255 / 219) as u8;
+        assert!(frame.bgra[1].abs_diff(expected) <= 5, "frame {index}");
+    };
+    check(reader.poster()?, 0);
+    for index in 1..=12 {
+        check(reader.frame(29_000 + (index * 1000 + 125) / 14)?, index);
+    }
+    check(reader.frame(reader.duration_ms())?, 15);
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs FFmpeg with libx264 and platform audio decoders"]
 fn waveform_respects_video_time_silence_no_audio_and_cancellation() -> Result<()> {

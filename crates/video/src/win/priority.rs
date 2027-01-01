@@ -112,6 +112,8 @@ pub(super) fn trusted(pid: u32) -> bool {
 
 /// Applies to the whole recorder, which does no other GPU work.
 pub(super) struct Priority {
+    // The scheduling API changes the entire process. Tests provide a local setter.
+    apply: fn(GpuPriority) -> Result<()>,
     level: GpuPriority,
     adapter: LUID,
     memory: u64,
@@ -124,6 +126,7 @@ impl Priority {
     pub fn new(device: &ID3D11Device, pid: u32, emit: &mut impl FnMut(Event)) -> Result<Self> {
         let gpu = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()? };
         let mut priority = Self {
+            apply: set,
             level: GpuPriority::Normal,
             adapter: gpu.AdapterLuid,
             memory: gpu.DedicatedVideoMemory as u64,
@@ -148,6 +151,10 @@ impl Priority {
         emit: &mut E,
         work: impl FnOnce(&mut E) -> Result<T>,
     ) -> Result<T> {
+        // No watchdog thread or channel when we cannot raise priority.
+        if self.level == GpuPriority::Normal || !trusted(self.pid) {
+            return work(emit);
+        }
         let (done, waiting) = mpsc::channel::<()>();
         let this = &mut *self;
         let (result, raised) = thread::scope(|scope| {
@@ -184,7 +191,7 @@ impl Priority {
         if !trusted(self.pid) {
             return None;
         }
-        let over = self.since.elapsed() >= self.stay;
+        let over = self.level == GpuPriority::Realtime && self.since.elapsed() >= self.stay;
         let level = next(self.level, waited, over, || {
             used_memory(self.adapter, self.memory)
         });
@@ -201,7 +208,11 @@ impl Priority {
         // Don't ask again for each frame if Windows refuses.
         self.level = level;
         self.since = Instant::now();
-        Event::Priority(set(level).map(|_| level).map_err(|e| format!("{e:#}")))
+        Event::Priority(
+            (self.apply)(level)
+                .map(|_| level)
+                .map_err(|e| format!("{e:#}")),
+        )
     }
 }
 
@@ -234,6 +245,10 @@ mod tests {
     #[test]
     fn a_failure_in_realtime_rules_it_out_for_that_game() {
         let mut priority = Priority {
+            apply: |level| {
+                assert_eq!(level, GpuPriority::High);
+                Ok(())
+            },
             level: GpuPriority::High,
             adapter: LUID::default(),
             memory: 0,

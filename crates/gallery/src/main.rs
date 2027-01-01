@@ -19,6 +19,7 @@ mod organize;
 mod panels;
 mod picks;
 mod presets;
+mod preview_cache;
 mod search_box;
 mod settings;
 mod sliders;
@@ -170,7 +171,7 @@ impl Gallery {
     fn new(
         updates: Receiver<workers::Update>,
         commands: Sender<Command>,
-        previews: Previews,
+        mut previews: Previews,
         platform: Rc<dyn gpui::Platform>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -191,7 +192,9 @@ impl Gallery {
         window.on_window_should_close(cx, move |_, cx| {
             view.update(cx, Self::may_close).unwrap_or(true)
         });
+        previews.set_foreground(window.is_window_active());
         cx.observe_window_activation(window, |app, window, cx| {
+            app.previews.set_foreground(window.is_window_active());
             if !window.is_window_active() {
                 app.stop_hover(cx);
                 app.stop_listening(cx);
@@ -204,10 +207,7 @@ impl Gallery {
                 app.stop_hover(cx);
                 app.pause_playback();
             }
-            app.previews
-                .set_visible(visible, |image| cx.drop_image(image, None));
-            app.waveforms.hidden = !visible;
-            app.request_previews(cx);
+            app.sync_preview_visibility(visible, cx);
             app.set_export_clock(visible, cx);
             if app.panel == Some(Panel::Audio) {
                 app.audio.levels = Default::default();
@@ -243,6 +243,7 @@ impl Gallery {
             // editor around, but allow a pending file operation to finish.
             let _ = view.update(cx, |app, cx| {
                 app.connected = false;
+                app.sync_preview_visibility(false, cx);
                 if app.exporting.is_some() || app.deleting() || app.saving_library {
                     app.close_when_idle = true;
                 } else {
@@ -303,8 +304,8 @@ impl Gallery {
             list_filter: Self::list_filter_field(window, cx),
             sidebar_visible: false,
             library_error: None,
+            waveforms: waveforms::Waveforms::new(previews.disk.clone()),
             previews,
-            waveforms: Default::default(),
             scanning: false,
             refresh_queued: false,
             #[cfg(windows)]
@@ -384,6 +385,9 @@ impl Gallery {
             self.drafts.clear();
         }
         if folder_changed || saved {
+            if let Some(path) = &self.snapshot.saved {
+                self.previews.after_save(path.clone());
+            }
             self.scan(cx);
         }
         cx.notify();
@@ -576,13 +580,20 @@ impl Gallery {
         self.refresh_queued = false;
         self.scanning = true;
         let folder = self.snapshot.settings.folder.clone();
+        let cache = self.previews.disk.clone();
         let task = cx.background_executor().spawn(async move {
-            Collection::load(&folder).map_err(|error| {
-                // Even an unplugged drive can have an active limit saved
-                // locally. The user must still be able to turn it off.
-                let metadata = library::catalog::Store::for_folder(&folder).and_then(|s| s.load());
-                (error, metadata)
-            })
+            Collection::load(&folder)
+                .map(|clips| {
+                    let maintenance = cache.maintenance(&folder, &clips.files);
+                    (clips, maintenance)
+                })
+                .map_err(|error| {
+                    // Even an unplugged drive can have an active limit saved
+                    // locally. The user must still be able to turn it off.
+                    let metadata =
+                        library::catalog::Store::for_folder(&folder).and_then(|s| s.load());
+                    (error, metadata)
+                })
         });
         cx.spawn(async move |view, cx| {
             let result = task.await;
@@ -597,7 +608,14 @@ impl Gallery {
                     return;
                 }
                 match result {
-                    Ok(clips) => app.apply_scan(clips, cx),
+                    Ok((clips, maintenance)) => {
+                        app.apply_scan(clips, cx);
+                        // Reading and trimming a large cache must never hold
+                        // up the appearance of the first gallery page.
+                        cx.background_executor()
+                            .spawn(async move { maintenance.run() })
+                            .detach();
+                    }
                     Err((err, metadata)) => {
                         app.stop_hover(cx);
                         match metadata {
@@ -728,12 +746,36 @@ impl Gallery {
         self.scan(cx);
     }
 
+    // Settings and fullscreen replace the gallery and timeline completely.
+    // Retain their completed previews, but don't keep seeking off-screen.
+    fn sync_preview_visibility(&mut self, window_visible: bool, cx: &mut Context<Self>) {
+        let visible = window_visible
+            && self.connected
+            && self.fullscreen.is_none()
+            && !self.panel.is_some_and(Panel::is_settings);
+        if self.waveforms.hidden == visible {
+            self.waveforms.hidden = !visible;
+            self.previews
+                .set_visible(visible, |image| cx.drop_image(image, None));
+            self.request_previews(cx);
+        }
+    }
+
     fn request_previews(&mut self, cx: &mut Context<Self>) {
         let mut requests = Vec::new();
-        if let Some(editor) = &self.editor
-            && editor.trim.duration > 0
-        {
-            requests.push(Request::Strip(editor.clip.clone(), editor.pictured));
+        if let Some(editor) = &self.editor {
+            // A card already knows the duration. Load the cached strip while
+            // the player is opening, without making it wait for the decoder.
+            let view = if editor.trim.duration > 0 {
+                Some(editor.pictured)
+            } else {
+                self.previews
+                    .card(&editor.clip)
+                    .map(|(_, ms)| timeline::View::whole(ms))
+            };
+            if let Some(view) = view {
+                requests.push(Request::Strip(editor.clip.clone(), view));
+            }
         }
         let visible = if self.editor.is_none() {
             self.library.rows.clone()
@@ -746,9 +788,13 @@ impl Gallery {
         let renaming = self.renaming_target();
         let closing = |clip: &Clip| self.being_deleted(clip) || renaming == Some(clip);
         requests.retain(|r| !closing(r.clip()));
+        let warm = self.editor.is_none()
+            && !self.deleting()
+            && renaming.is_none()
+            && self.exporting.is_none();
         let audible = self.editor.as_ref().filter(|e| !closing(&e.clip));
         self.waveforms.request(audible, cx);
-        self.previews.request(requests, cx);
+        self.previews.request(requests, warm, cx);
     }
 
     fn open_folder(&mut self, file: Option<PathBuf>, cx: &mut Context<Self>) {
