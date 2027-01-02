@@ -36,6 +36,7 @@ impl Notice {
             Self::RecordingStarted(_) => "Recording started",
             Self::RecordingSaved { .. } => "Recording saved",
             Self::Bookmark(_) => "Bookmark added",
+            Self::Screenshot(..) => "Screenshot saved",
         }
     }
 
@@ -46,6 +47,8 @@ impl Notice {
             Self::RecordingStarted(None) => "Stop it from the tray".into(),
             Self::RecordingSaved { duration_ms } => clock_label((duration_ms + 500) / 1000),
             Self::Bookmark(seconds) => clock_label(u64::from(*seconds)),
+            // The font has no multiplication sign.
+            Self::Screenshot(width, height) => format!("{width} x {height}"),
         }
     }
 }

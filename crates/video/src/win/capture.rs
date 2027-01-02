@@ -329,6 +329,15 @@ impl Capture {
         Ok(())
     }
 
+    /// A window that stands still sends a picture again once its capture is
+    /// reopened. A monitor keeps its own pace.
+    pub fn refresh(&mut self, emit: &mut impl FnMut(Event)) -> Result<()> {
+        match self.source {
+            Source::Window(_) => self.use_window(None, emit),
+            Source::Monitor(_) => Ok(()),
+        }
+    }
+
     pub fn next(&mut self, emit: &mut impl FnMut(Event)) -> Result<Option<Frame>> {
         self.choose_source(emit)?;
         let window = match &mut self.source {

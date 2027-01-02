@@ -295,6 +295,7 @@ impl Gallery {
             .px(px(24.))
             .py(gap)
             .child(self.storage(cx))
+            .child(self.screenshot_storage(cx))
             .child(rule())
             .child(usage_block)
             .child(rule())

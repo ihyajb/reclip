@@ -93,6 +93,8 @@ pub fn run(with_mic: bool) -> Result<()> {
         settings.game_sound = true;
         settings.apps.clear();
     }
+    // The test asks the user to speak, not to hold a key.
+    settings.talk_key = None;
     // Plain --check remains a tone-only diagnostic. Only the explicit
     // mic check may record the room, and it still respects stored mute.
     if !settings.mic_enabled() {

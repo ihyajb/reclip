@@ -667,6 +667,8 @@ impl Gallery {
             "Mic unavailable. Check device access or select another input."
         } else if settings.mic_enabled() && mix.mic_level == 0 {
             "At 0%, no mic audio is saved. Use Mic off to clear the buffer."
+        } else if settings.push_to_talk().is_some() {
+            "Your mic is recorded only while you hold the push to talk key."
         } else if game_on {
             "Input meters show sound before volume and noise filtering."
         } else {

@@ -6,6 +6,7 @@ pub mod library;
 pub mod log;
 pub mod pads;
 mod shortcuts;
+mod talk;
 pub use audio::{
     AppList, AppSound, AppStatus, AudioLevels, InputList, MAX_APPS, MicrophoneDevice, RecordingMix,
     SaveFeedback,
@@ -15,9 +16,10 @@ pub use shortcuts::{
     Action, Bind, Key, MAX_SHORTCUTS, Modifiers, MouseButton, SAVE_LENGTHS, Shortcut, Trigger,
     valid_shortcuts,
 };
+pub use talk::{TalkKey, TalkReader};
 pub mod updates;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use directories::UserDirs;
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,7 @@ pub const MIC_FRAME: usize = 2; // mono, signed 16-bit little endian
 #[serde(default)]
 pub struct Settings {
     pub folder: PathBuf,
+    pub screenshot_folder: PathBuf,
     pub buffer_seconds: u32,
     pub auto: bool,
     pub games: Vec<String>,
@@ -54,6 +57,9 @@ pub struct Settings {
     pub shortcuts: Vec<Shortcut>,
     /// Starts and stops a full recording.
     pub record_key: Option<Trigger>,
+    pub screenshot_key: Option<Trigger>,
+    /// Record the microphone only while this is held. None keeps it open.
+    pub talk_key: Option<TalkKey>,
     pub hide_capture_border: bool,
     pub update_reminders: bool,
     /// Install a newer release when Reclip opens, before anything records.
@@ -68,6 +74,11 @@ impl Settings {
     /// Preserve the promise of silent recording for existing Audio Off profiles.
     pub fn mic_enabled(&self) -> bool {
         self.microphone && self.audio != Audio::Off
+    }
+
+    /// The key that opens the microphone, if it is recorded at all.
+    pub fn push_to_talk(&self) -> Option<TalkKey> {
+        self.talk_key.filter(|_| self.mic_enabled())
     }
 
     /// Maximum height, frames per second and target bits per second.
@@ -137,16 +148,18 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let folder = UserDirs::new()
-            .map(|dirs| {
-                dirs.video_dir()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| dirs.home_dir().join("Videos"))
-            })
-            .unwrap_or_else(|| PathBuf::from("Videos"))
-            .join("Reclip");
+        let dirs = UserDirs::new();
+        let folder = |known: fn(&UserDirs) -> Option<&Path>, name: &str| {
+            dirs.as_ref()
+                .map(|dirs| {
+                    known(dirs).map_or_else(|| dirs.home_dir().join(name), Path::to_path_buf)
+                })
+                .unwrap_or_else(|| PathBuf::from(name))
+                .join("Reclip")
+        };
         Self {
-            folder,
+            folder: folder(UserDirs::video_dir, "Videos"),
+            screenshot_folder: folder(UserDirs::picture_dir, "Pictures"),
             buffer_seconds: 30,
             auto: true,
             games: DEFAULT_GAMES
@@ -165,6 +178,8 @@ impl Default for Settings {
             save_feedback: SaveFeedback::default(),
             shortcuts: vec![Shortcut::default()],
             record_key: Some(Trigger::ALT_F8),
+            screenshot_key: Some(Trigger::F7),
+            talk_key: None,
             hide_capture_border: false,
             update_reminders: true,
             auto_update: false,
@@ -353,6 +368,9 @@ pub struct Snapshot {
     pub notice_is_error: bool,
     pub warning: Option<String>,
     pub saved: Option<PathBuf>,
+    /// The latest screenshot.
+    #[serde(default)]
+    pub screenshot: Option<PathBuf>,
     /// Shortcuts that another program is holding while Reclip needs them.
     #[serde(default)]
     pub busy_shortcuts: Vec<Trigger>,
@@ -378,17 +396,22 @@ impl Snapshot {
             .map(|key| key.to_string())
     }
 
-    /// A shortcut the user set up doesn't work. The recording key that Reclip
-    /// starts with is only marked beside its setting.
+    /// A shortcut the user set up doesn't work. The keys that Reclip starts
+    /// with for recording and screenshots are only marked beside their setting.
     pub fn shortcut_conflict(&self) -> bool {
         self.conflicts().next().is_some()
     }
 
     pub fn conflicts(&self) -> impl Iterator<Item = &Trigger> {
-        let saves = &self.settings.shortcuts;
-        self.busy_shortcuts
-            .iter()
-            .filter(move |&&busy| busy != Trigger::ALT_F8 || busy.saves_replay(saves))
+        let own = [
+            (Trigger::ALT_F8, Action::Record),
+            (Trigger::F7, Action::Screenshot),
+        ];
+        let binds = self.settings.binds();
+        self.busy_shortcuts.iter().filter(move |&&busy| {
+            let mut ours = binds.iter().filter(|bind| bind.trigger == busy);
+            !ours.any(|bind| own.contains(&(bind.trigger, bind.action)))
+        })
     }
 
     /// The first working shortcut that saves the whole replay, as Save replay does.
@@ -408,6 +431,8 @@ pub enum Command {
     Save(Option<u32>),
     ToggleRecording,
     Bookmark,
+    /// Save the game's next picture to the screenshots folder.
+    Screenshot,
     Pause,
     Resume,
     Record(GameWindow),
@@ -435,6 +460,8 @@ pub enum Command {
     AddMissingGames,
     SetShortcuts(Vec<Shortcut>),
     SetRecordKey(Option<Trigger>),
+    SetScreenshotKey(Option<Trigger>),
+    SetTalkKey(Option<TalkKey>),
     /// Release every shortcut so the gallery can hear a new one being pressed.
     EditShortcuts(bool),
     SetHideCaptureBorder(bool),
@@ -453,6 +480,7 @@ pub enum Command {
     /// Also switches to the custom quality.
     SetCustomQuality(CustomQuality),
     SetFolder(PathBuf),
+    SetScreenshotFolder(PathBuf),
     /// Notification from the gallery, never a request to remove a file.
     ClipDeleted(PathBuf),
     ClipRenamed {
@@ -597,6 +625,32 @@ mod tests {
         assert_eq!(state.visible_key().as_deref(), Some("Alt+F8"));
         assert!(state.record_key().is_none());
         assert_eq!(state.settings.binds()[0].action, Action::Save(None));
+    }
+
+    #[test]
+    fn a_busy_default_key_warns_only_when_the_user_chose_it() {
+        let mut state = Snapshot {
+            busy_shortcuts: vec![Trigger::ALT_F8, Trigger::F7],
+            ..Default::default()
+        };
+        assert!(!state.shortcut_conflict());
+        state.settings.screenshot_key = None;
+        state.settings.record_key = Some(Trigger::F7);
+        state.busy_shortcuts = vec![Trigger::F7];
+        assert!(state.shortcut_conflict());
+    }
+
+    #[test]
+    fn push_to_talk_never_turns_the_microphone_on() {
+        let mut settings = Settings {
+            talk_key: Some("V".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(settings.push_to_talk().is_some());
+        settings.microphone = false;
+        assert!(settings.push_to_talk().is_none() && !settings.mic_enabled());
+        assert!(settings.screenshot_folder.ends_with("Reclip"));
+        assert_ne!(settings.screenshot_folder, settings.folder);
     }
 
     #[test]

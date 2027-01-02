@@ -23,7 +23,7 @@ use reclip_core::{
 use reclip_video::{BorderAccess, CaptureBorder};
 
 use crate::{
-    Input, Launch, Notice, SavedClip, apps,
+    Input, Launch, Notice, SavedClip, SavedScreenshot, apps,
     audio_panel::AudioPanel,
     config::{self, Preferences},
     gallery::Gallery,
@@ -31,6 +31,7 @@ use crate::{
     platform::{self, Tray},
     recording::{self, Message, Recorder},
     replay::{Clip, Replay},
+    screenshot,
     selection::{self, Desktop},
     session::Session,
     updates::{Checker, install::Updater},
@@ -84,6 +85,8 @@ fn add_missing_games(games: &mut Vec<String>) -> Result<()> {
 // One write in progress and one queued snapshot. Count the active job
 // as well as the channel, even if the writer hasn't woken up yet.
 pub const MAX_PENDING_SAVES: usize = 2;
+/// A 4K picture takes about 60 MB until it is written.
+const MAX_SCREENSHOTS: usize = 3;
 
 struct Save {
     clip: Clip,
@@ -215,6 +218,8 @@ struct Controller {
     background_alert: Option<String>,
     logged: (String, Option<(String, Instant)>),
     saves: usize,
+    /// Screenshots that are being written.
+    screenshots: Vec<thread::JoinHandle<()>>,
     releases: Checker,
     updater: Updater,
     hold: Option<Hold>,
@@ -264,7 +269,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, launch: Launch) -
         if settings.mic_enabled() { "on" } else { "off" },
         if pref.paused { ", paused" } else { "" },
     ));
-    crate::leftovers::start(&settings.folder, tx.clone());
+    crate::leftovers::start(&settings.folder, &settings.screenshot_folder, tx.clone());
     let (writer, requests) = mpsc::sync_channel::<Save>(MAX_PENDING_SAVES);
     let sender = tx.clone();
     let worker = thread::Builder::new()
@@ -371,6 +376,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, launch: Launch) -
         background_alert: None,
         logged: Default::default(),
         saves: 0,
+        screenshots: Vec::new(),
     };
     if !background {
         app.open()?;
@@ -481,8 +487,12 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, launch: Launch) -
     // Close the queue, letting a just-saved clip finish even if Quit followed F8.
     drop(app.writer);
     let _ = worker.join();
+    for shot in app.screenshots.drain(..) {
+        let _ = shot.join();
+    }
     for input in rx.try_iter() {
         let problem = match input {
+            Input::Screenshot(Err(error)) => format!("Could not save a screenshot: {error:#}"),
             Input::Saved(_, Err(error)) => format!("Could not save a pending clip: {error:#}"),
             Input::Recorded(_, outcome) => match outcome.error {
                 Some(error) => format!("The recording has a problem: {error}"),
@@ -980,6 +990,20 @@ impl Controller {
                     self.settings_issue = None;
                 }
             }
+            Input::Picture(id, result) if self.active(id) => {
+                let image = result
+                    .map_err(anyhow::Error::msg)
+                    .context("Couldn't take a screenshot")?;
+                self.write_screenshot(image)?;
+            }
+            Input::Screenshot(result) => {
+                let saved = result.context("Could not save the screenshot")?;
+                let name = saved.path.file_name().unwrap_or_default().to_string_lossy();
+                let text = format!("Saved {name}");
+                let (width, height) = saved.size;
+                self.confirm(saved.source, Notice::Screenshot(width, height), text);
+                self.state.screenshot = Some(saved.path);
+            }
             // Late events from a window that was closed or replaced must not
             // change the new session's status or resources.
             _ => {}
@@ -1142,6 +1166,44 @@ impl Controller {
             Notice::Bookmark(seconds),
             format!("Added bookmark {number}"),
         );
+        Ok(())
+    }
+
+    /// Ask the capture for its next picture. It answers within moments.
+    fn ask_screenshot(&mut self) -> Result<()> {
+        let session = self
+            .session
+            .as_ref()
+            .filter(|_| matches!(self.state.state, State::Recording { .. }))
+            .context("Open a game first. Then you can take a screenshot.")?;
+        self.screenshots.retain(|shot| !shot.is_finished());
+        ensure!(
+            self.screenshots.len() < MAX_SCREENSHOTS,
+            "Screenshots are still saving. Please try again."
+        );
+        session.ask_screenshot();
+        Ok(())
+    }
+
+    fn write_screenshot(&mut self, image: reclip_video::Image) -> Result<()> {
+        let session = self.session.as_ref().context("The game closed")?;
+        let settings = &self.state.settings;
+        let game = selection::label(&session.window, settings);
+        let source = (session.window.hwnd, session.window.pid);
+        let folder = settings.screenshot_folder.clone();
+        let (tx, when) = (self.tx.clone(), Local::now());
+        let writer = thread::Builder::new()
+            .name("screenshot".into())
+            .spawn(move || {
+                platform::writer_priority();
+                let result = screenshot::save(&image, &folder, &game, when);
+                let _ = tx.send(Input::Screenshot(result.map(|path| SavedScreenshot {
+                    path,
+                    source,
+                    size: (image.width, image.height),
+                })));
+            })?;
+        self.screenshots.push(writer);
         Ok(())
     }
 
@@ -1339,6 +1401,9 @@ impl Controller {
             command,
             Command::SetShortcuts(_)
                 | Command::SetRecordKey(_)
+                | Command::SetScreenshotKey(_)
+                | Command::SetTalkKey(_)
+                | Command::SetScreenshotFolder(_)
                 | Command::EditShortcuts(_)
                 | Command::AddApp(_)
                 | Command::SetAppEnabled(..)
@@ -1362,6 +1427,7 @@ impl Controller {
             Command::Save(_) if self.recording.is_some() => return self.bookmark(),
             Command::Save(seconds) => return self.save(seconds),
             Command::Bookmark => return self.bookmark(),
+            Command::Screenshot => return self.ask_screenshot(),
             Command::ToggleRecording => {
                 if self.recording.is_none() {
                     return self.start_recording();
@@ -1450,22 +1516,23 @@ impl Controller {
                 return Ok(());
             }
             Command::SetAuto(enabled) => settings.auto = enabled,
-            Command::SetShortcuts(list) => {
-                let shortcuts = valid_shortcuts(&list);
-                ensure!(
-                    settings
-                        .record_key
-                        .is_none_or(|key| !key.saves_replay(&shortcuts)),
-                    "That key already starts and stops a full recording."
-                );
-                settings.shortcuts = shortcuts;
-            }
-            Command::SetRecordKey(key) => {
-                ensure!(
-                    key.is_none_or(|key| !key.saves_replay(&settings.shortcuts)),
-                    "That key already saves a replay."
-                );
-                settings.record_key = key;
+            Command::SetShortcuts(_)
+            | Command::SetRecordKey(_)
+            | Command::SetScreenshotKey(_)
+            | Command::SetTalkKey(_) => {
+                let mut changed = settings.clone();
+                match command {
+                    Command::SetShortcuts(list) => changed.shortcuts = valid_shortcuts(&list),
+                    Command::SetRecordKey(key) => changed.record_key = key,
+                    Command::SetScreenshotKey(key) => changed.screenshot_key = key,
+                    Command::SetTalkKey(key) => changed.talk_key = key,
+                    _ => {}
+                }
+                ensure!(!changed.keys_clash(), "Another keybind already uses that.");
+                *settings = changed;
+                if let Some(session) = &mut self.session {
+                    session.set_push_to_talk(settings.talk_key);
+                }
             }
             Command::EditShortcuts(listening) => {
                 self.listening = listening && self.gallery.is_some();
@@ -1606,6 +1673,10 @@ impl Controller {
                 self.state.saved = None;
                 self.settings_issue = None;
             }
+            Command::SetScreenshotFolder(folder) => {
+                config::check_folder(&folder)?;
+                settings.screenshot_folder = folder;
+            }
             Command::AddGame(input) => add_game(&mut settings.games, &config::game(&input)?)?,
             Command::NameGame { entry, name } => {
                 let exe = config::game(&entry)?;
@@ -1666,6 +1737,10 @@ impl Controller {
                 kept.replay.clear_app(&app.exe);
             }
         }
+        // So does a microphone that is off, replaced or waits for its key.
+        let quiet = !settings.mic_enabled()
+            || old.microphone_device != settings.microphone_device
+            || (old.talk_key.is_none() && settings.talk_key.is_some());
         // The same goes for the end of a recording that isn't written yet.
         if let Some(recording) = &self.recording {
             let tap = recording.recorder.tap();
@@ -1674,7 +1749,7 @@ impl Controller {
             if silent && (old.audio, old.game_sound) != (settings.audio, settings.game_sound) {
                 tap.send(Message::ClearGame);
             }
-            if !settings.mic_enabled() || old.microphone_device != settings.microphone_device {
+            if quiet {
                 tap.send(Message::ClearMic);
             }
             // Without a session nothing knows which captures also held the app.
@@ -1688,7 +1763,7 @@ impl Controller {
         if old.audio != settings.audio || old.game_sound != settings.game_sound {
             self.kept = None;
         } else if let Some(kept) = &mut self.kept
-            && (!settings.mic_enabled() || old.microphone_device != settings.microphone_device)
+            && quiet
         {
             kept.replay.clear_mic();
         }
@@ -2045,10 +2120,12 @@ mod tests {
             state: Snapshot {
                 settings: Settings {
                     folder: temp.to_owned(),
+                    screenshot_folder: temp.join("Screenshots"),
                     auto: false,
                     audio: reclip_core::Audio::Off,
                     update_reminders: false,
                     record_key: None,
+                    screenshot_key: None,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -2074,6 +2151,7 @@ mod tests {
             background_alert: None,
             logged: Default::default(),
             saves: 0,
+            screenshots: Vec::new(),
         };
         (app, rx, jobs)
     }
@@ -2153,6 +2231,53 @@ mod tests {
         let quiet = quiet.unwrap() as u64 * each;
         println!("Longest silence: {quiet} ms");
         assert!(quiet < 1_500);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "captures a temporary window with the real encoder and tray. Quit Reclip and free F8 first"]
+    fn a_screenshot_goes_to_its_own_folder_and_leaves_the_replay_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_child, window) = target(&temp.path().join("freeze"), 60, None);
+        let (mut app, rx, _jobs) = live(temp.path(), window);
+        assert!(app.command(Command::Screenshot).is_err());
+        wait_for(&mut app, &rx, 15, "live footage", &|s| {
+            s.can_save() && s.buffered_ms >= 2_000
+        });
+        let before = app.state.buffered_ms;
+        let asked = Instant::now();
+        app.command(Command::Screenshot).unwrap();
+        wait_for(&mut app, &rx, 5, "a screenshot", &|s| {
+            s.screenshot.is_some()
+        });
+        println!("Saved after {:?}", asked.elapsed());
+        let path = app.state.screenshot.clone().unwrap();
+        assert_eq!(
+            path.parent(),
+            Some(temp.path().join("Screenshots").as_path())
+        );
+        let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let reader = png::Decoder::new(file).read_info().unwrap();
+        let (width, height) = (reader.info().width, reader.info().height);
+        println!("{width} x {height}");
+        assert!(width > 100 && height > 100);
+        assert!(app.state.buffered_ms >= before && !app.state.held);
+        // Another folder and key take effect without a new capture.
+        let id = app.session.as_ref().unwrap().id;
+        let other = temp.path().join("Other");
+        let f9 = Some("F9".parse().unwrap());
+        app.command(Command::SetScreenshotFolder(other.clone()))
+            .unwrap();
+        app.command(Command::SetScreenshotKey(f9)).unwrap();
+        assert!(app.command(Command::SetRecordKey(f9)).is_err());
+        let talk = Some("F9".parse().unwrap());
+        assert!(app.command(Command::SetTalkKey(talk)).is_err());
+        assert_eq!(app.state.settings.talk_key, None);
+        app.command(Command::Screenshot).unwrap();
+        wait_for(&mut app, &rx, 5, "the other folder", &|s| {
+            s.screenshot.as_ref().and_then(|p| p.parent()) == Some(other.as_path())
+        });
+        assert_eq!(app.session.as_ref().unwrap().id, id);
     }
 
     #[test]

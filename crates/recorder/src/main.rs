@@ -15,9 +15,11 @@ mod mux;
 mod platform;
 mod recording;
 mod replay;
+mod screenshot;
 mod selection;
 mod session;
 mod storage;
+mod talk;
 mod updates;
 
 use anyhow::Result;
@@ -28,6 +30,12 @@ struct SavedClip {
     path: PathBuf,
     source: (u64, u32),
     duration_ms: u64,
+}
+
+struct SavedScreenshot {
+    path: PathBuf,
+    source: (u64, u32),
+    size: (u32, u32),
 }
 
 /// A short confirmation over the game.
@@ -44,6 +52,8 @@ enum Notice {
     },
     /// The position in the recording, in seconds.
     Bookmark(u32),
+    /// Its width and height.
+    Screenshot(u32, u32),
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -67,6 +77,9 @@ enum Input {
         reclip_core::MicStatus,
     ),
     Ended(u64, Result<()>),
+    /// The picture that was asked for, by session.
+    Picture(u64, Result<reclip_video::Image, String>),
+    Screenshot(Result<SavedScreenshot>),
     /// Names the earlier footage this save used, if capture had ended.
     Saved(Option<u64>, Result<SavedClip>),
     Indexed(PathBuf, std::io::Result<bool>),

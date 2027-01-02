@@ -4,6 +4,7 @@ mod graphics;
 mod monitor;
 mod priority;
 mod samples;
+mod screenshot;
 mod transform;
 
 use std::{
@@ -27,12 +28,13 @@ use windows::Win32::{
 };
 
 use crate::{
-    BorderAccess, CaptureBorder, EncoderSettings, Event, Target,
+    BorderAccess, CaptureBorder, EncoderSettings, Event, ScreenshotRequest, Target,
     timing::{Format, Resize, Size, qpc_ticks},
 };
 use capture::Capture;
 use encoder::Encoder;
 use priority::{Priority, trusted};
+use screenshot::Screenshots;
 
 /// Keep the multithreaded apartment alive between captures. Otherwise the last
 /// RoUninitialize unloads GraphicsCapture.dll while one of its own threads can
@@ -144,6 +146,7 @@ pub(super) fn run(
     stop: Arc<AtomicBool>,
     border: CaptureBorder,
     steady: Arc<AtomicBool>,
+    screenshot: ScreenshotRequest,
     mut emit: impl FnMut(Event),
 ) -> Result<()> {
     // Auto-detection can find an already minimized game at app startup.
@@ -178,6 +181,7 @@ pub(super) fn run(
         capture.sync_border(&border, &mut emit);
         capture.start(format.fps)?;
         let mut waiting = Some(Instant::now());
+        let mut screenshots = Screenshots::new(&device, screenshot.clone());
         let mut resize = Resize::new(capture.size(), Instant::now());
         while !stop.load(Ordering::Acquire) && capture.running() {
             capture.sync_border(&border, &mut emit);
@@ -195,6 +199,12 @@ pub(super) fn run(
                 } else if since.elapsed() > Duration::from_secs(12) {
                     return Err(anyhow::Error::msg(NoFrames));
                 }
+            }
+            if waiting.is_none()
+                && !target.minimized()
+                && screenshots.update(frame.as_ref(), &mut emit)
+            {
+                capture.refresh(&mut emit)?;
             }
             encoder
                 .pump(&mut emit)
@@ -303,6 +313,7 @@ mod tests {
                 stopped,
                 CaptureBorder::default(),
                 steady,
+                ScreenshotRequest::default(),
                 |e| {
                     let _ = tx.send((Instant::now(), e));
                 },
@@ -353,12 +364,93 @@ mod tests {
                     (fresh, previous, last) = (false, pts_100ns, at);
                     packets += 1;
                 }
-                Event::BorderChanged { .. } | Event::SourceChanged { .. } | Event::Priority(_) => {}
+                Event::BorderChanged { .. }
+                | Event::SourceChanged { .. }
+                | Event::Screenshot(_)
+                | Event::Priority(_) => {}
             }
         }
         println!("{sizes:?}, {packets} pictures, longest gap {gap:?}");
         assert_eq!(sizes, [(640, 360), (1280, 720)]);
         assert!(packets > 200 && gap < Duration::from_secs(3));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "records a temporary window with a real encoder on an interactive desktop"]
+    fn a_screenshot_has_the_size_of_the_window_even_when_it_stands_still() -> Result<()> {
+        // SAFETY: The class is a system class and this thread owns the window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                // SS_WHITERECT fills it with white.
+                WS_POPUP | WS_VISIBLE | WINDOW_STYLE(6),
+                0,
+                0,
+                1000,
+                700,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let target = Target {
+            hwnd: hwnd.0 as usize as u64,
+            pid: std::process::id(),
+        };
+        // The recording itself is much smaller.
+        let settings = EncoderSettings {
+            max_height: 360,
+            fps: 30,
+            bitrate: 2_000_000,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let request = ScreenshotRequest::default();
+        let (stopped, asked) = (stop.clone(), request.clone());
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (border, steady) = (CaptureBorder::default(), Arc::default());
+            run(target, settings, stopped, border, steady, asked, |e| {
+                let _ = tx.send(e);
+            })
+        });
+        let wait = |seconds| {
+            let end = Instant::now() + Duration::from_secs(seconds);
+            while Instant::now() < end {
+                unsafe {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(3);
+        // Nothing repaints the window from here on.
+        for _ in 0..2 {
+            request.ask();
+            wait(2);
+        }
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap()?;
+        unsafe { DestroyWindow(hwnd)? };
+        let mut pictures = Vec::new();
+        for event in rx {
+            if let Event::Screenshot(result) = event {
+                pictures.push(result.map_err(anyhow::Error::msg)?);
+            }
+        }
+        assert_eq!(pictures.len(), 2);
+        for picture in pictures {
+            assert_eq!((picture.width, picture.height), (1000, 700));
+            assert_eq!(picture.bgra.len(), 1000 * 700 * 4);
+            let middle = &picture.bgra[(350 * 1000 + 500) * 4..][..3];
+            assert_eq!(middle, [255; 3]);
+        }
         Ok(())
     }
 }

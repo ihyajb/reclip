@@ -71,6 +71,35 @@ impl CaptureBorder {
     }
 }
 
+/// Asks a running capture for one picture at the game's own size. Asking again
+/// before it arrives changes nothing.
+#[derive(Default, Clone)]
+pub struct ScreenshotRequest(Arc<AtomicBool>);
+
+impl ScreenshotRequest {
+    pub fn ask(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    #[cfg(windows)]
+    fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Pixels in blue, green, red, unused order without padding between rows.
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image {} x {}", self.width, self.height)
+    }
+}
+
 /// How soon Windows runs the recorder's GPU work beside the game's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuPriority {
@@ -90,6 +119,8 @@ pub enum Event {
         monitor: bool,
         error: Option<String>,
     },
+    /// The answer to a [`ScreenshotRequest`].
+    Screenshot(std::result::Result<Image, String>),
     /// Discard packets from any previous stream, including after encoder fallback.
     Started {
         encoder: String,
@@ -132,6 +163,7 @@ pub fn run(
     stop: Arc<AtomicBool>,
     border: CaptureBorder,
     steady: Arc<AtomicBool>,
+    screenshot: ScreenshotRequest,
     event: impl FnMut(Event) + Send + 'static,
 ) -> Result<()> {
     ensure!(target.hwnd != 0 && target.pid != 0, "Select a game window");
@@ -147,11 +179,11 @@ pub fn run(
 
     #[cfg(windows)]
     {
-        win::run(target, settings, stop, border, steady, event)
+        win::run(target, settings, stop, border, steady, screenshot, event)
     }
     #[cfg(not(windows))]
     {
-        let _ = (stop, border, steady, event);
+        let _ = (stop, border, steady, screenshot, event);
         anyhow::bail!("Window capture requires Windows")
     }
 }

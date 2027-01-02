@@ -164,6 +164,8 @@ struct Status {
     recording: bool,
     recordable: bool,
     record_key: Option<String>,
+    capturing: bool,
+    screenshot_key: Option<String>,
     update: bool,
     key: Option<String>,
     mic: Option<bool>,
@@ -314,11 +316,13 @@ impl Tray {
         // key active after a change. Footage from an ended capture still
         // needs its keys.
         let recording = snapshot.recording.is_some();
-        let armed = if (active || savable || recording) && !listening {
+        let mut armed = if (active || savable || recording) && !listening {
             snapshot.settings.binds()
         } else {
             Vec::new()
         };
+        // Old footage can be saved, but there is no picture to take.
+        armed.retain(|bind| active || bind.action != Action::Screenshot);
         let busy = self.arm(&armed);
         let key = |action| {
             armed
@@ -326,7 +330,8 @@ impl Tray {
                 .find(|bind| bind.action == action && !busy.contains(&bind.trigger))
                 .map(|bind| bind.trigger.to_string())
         };
-        let (key, record_key) = (key(Action::Save(None)), key(Action::Record));
+        let (save_key, record_key) = (key(Action::Save(None)), key(Action::Record));
+        let screenshot_key = key(Action::Screenshot);
         let mut tip = match state {
             State::Suspended { game } => format!("Reclip · {game} minimized"),
             State::Paused => "Reclip · Paused".into(),
@@ -345,6 +350,7 @@ impl Tray {
             tip.push_str(match (&snapshot.microphone, mic) {
                 (_, None) => " · Audio off",
                 (_, Some(false)) => " · Mic off",
+                (MicStatus::Live, _) if snapshot.settings.talk_key.is_some() => " · Push to talk",
                 (MicStatus::Live, _) => " · Mic live",
                 (MicStatus::Unavailable(_), _) => " · Mic unavailable",
                 _ => " · Mic starting",
@@ -371,7 +377,9 @@ impl Tray {
             recording,
             recordable: recording || snapshot.can_record(),
             record_key,
-            key,
+            capturing: matches!(state, State::Recording { .. }),
+            screenshot_key,
+            key: save_key,
         };
         let mut old = self.status.lock();
         if *old != status {
@@ -553,6 +561,16 @@ fn menu(hwnd: HWND, context: &Context) {
         };
         wide_text(&mut save, &with_key(label, &status.record_key));
         AppendMenuW(popup, flags, 7, save.as_ptr());
+        let flags = if status.capturing {
+            MF_STRING
+        } else {
+            MF_GRAYED
+        };
+        wide_text(
+            &mut save,
+            &with_key("Take screenshot", &status.screenshot_key),
+        );
+        AppendMenuW(popup, flags, 8, save.as_ptr());
         let mic_flags = if status.mic.is_some() {
             MF_STRING
         } else {
@@ -601,6 +619,7 @@ fn menu(hwnd: HWND, context: &Context) {
             5 => Input::Quit,
             6 => Input::Command(Command::SetMicrophone(!status.mic.unwrap_or_default())),
             7 => Input::Command(Command::ToggleRecording),
+            8 => Input::Command(Command::Screenshot),
             _ => return,
         };
         let _ = context.tx.send(input);
@@ -706,6 +725,7 @@ mod tests {
         let settings = reclip_core::Settings {
             shortcuts: list.to_vec(),
             record_key: None,
+            screenshot_key: None,
             ..Default::default()
         };
         settings.binds()
@@ -777,6 +797,7 @@ mod tests {
             };
             snapshot.settings.shortcuts = keys.to_vec();
             snapshot.settings.record_key = None;
+            snapshot.settings.screenshot_key = None;
             tray.publish(&snapshot, saves, saves == 1, false)
         };
         // Another program's claim on this thread, by an ID of its own.
@@ -792,6 +813,7 @@ mod tests {
             match rx.try_recv() {
                 Ok(Input::Command(Command::Save(seconds))) => Some(seconds),
                 Ok(Input::Command(Command::ToggleRecording)) => Some(Some(0)),
+                Ok(Input::Command(Command::Screenshot)) => Some(Some(1)),
                 Err(_) => None,
                 Ok(_) => panic!("unexpected input"),
             }
@@ -805,8 +827,12 @@ mod tests {
             ..Default::default()
         };
         audio.settings.record_key = None;
+        audio.settings.screenshot_key = None;
         tray.publish(&audio, 0, false, false);
         assert!(tray.status.lock().tip.contains("Mic live"));
+        audio.settings.talk_key = Some("V".parse().unwrap());
+        tray.publish(&audio, 0, false, false);
+        assert!(tray.status.lock().tip.contains("Push to talk"));
         assert_eq!(tray.status.lock().mic, Some(true));
         audio.settings.microphone = false;
         tray.publish(&audio, 0, false, false);
@@ -898,6 +924,7 @@ mod tests {
             ..Default::default()
         };
         full.settings.record_key = Some("Alt+F9".parse().unwrap());
+        full.settings.screenshot_key = None;
         assert!(tray.publish(&full, 0, false, false).is_empty());
         assert!(owned(&tray, 2) && !tray.status.lock().recording);
         assert_eq!(press(&tray, "Alt+F9"), Some(Some(0)));
@@ -907,5 +934,18 @@ mod tests {
         assert!(owned(&tray, 2) && tray.status.lock().recording);
         assert_eq!(tray.status.lock().record_key.as_deref(), Some("Alt+F9"));
         assert_eq!(press(&tray, "Alt+F9"), Some(Some(0)));
+
+        // A screenshot needs a game that is being captured, not old footage.
+        full.settings.screenshot_key = Some("F9".parse().unwrap());
+        tray.publish(&full, 0, false, false);
+        assert!(owned(&tray, 2) && !tray.status.lock().capturing);
+        assert_eq!(press(&tray, "F9"), None);
+        full.state = State::Starting {
+            game: "Test".into(),
+        };
+        tray.publish(&full, 0, false, false);
+        assert_eq!(press(&tray, "F9"), Some(Some(1)));
+        let status = tray.status.lock().clone();
+        assert_eq!(status.screenshot_key.as_deref(), Some("F9"));
     }
 }

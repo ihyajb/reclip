@@ -40,6 +40,15 @@ Click the gear or press **Ctrl+,** for settings. The page has its own menu on th
 - **Settings → Storage → Clips folder** starts at `Videos\Reclip`. Changing it switches the gallery and future saves, leaving older files in place. Use the folder icon to open it. Settings live in `%LOCALAPPDATA%\Reclip\settings.json`. If that file can't be read, Reclip starts paused and keeps a copy named `settings.invalid.json`.
 - **Start with Windows** opens the recorder quietly in the tray at sign-in. It starts off. If you move the folder, turn it on again from the new location.
 
+### Screenshots
+
+Press **F7** during a game to save a picture of it. **Take screenshot** in the tray menu does the same. Change or remove the key under [**Settings → Keybinds**](keybinds.png). If you already used F7 to save or record before upgrading, it keeps that job and screenshots start without a key.
+
+- **Screenshots have their own folder**, `Pictures\Reclip` at first. Choose another one under **Settings → Storage → Screenshots folder**. If OneDrive backs up your Pictures folder, it uploads them too, so pick a folder elsewhere to keep them on your PC.
+- Each one is a PNG at the size of the game window, even if your clips are smaller. The overlay, notifications and other windows stay out of it, apart from the [fullscreen OpenGL games](#limitations-and-troubleshooting) that are captured from the monitor.
+- The replay or recording keeps going. **On save** also decides whether you see or hear a confirmation.
+- The key works while a game is being captured. A minimized game has no picture to save.
+
 ### Full recordings
 
 Press **Alt+F8** during a game to record everything, and press it again to stop. **Record** in the title bar and the tray menu do the same. Change or remove the key under [**Settings → Keybinds**](keybinds.png). If another program already uses Alt+F8, the key turns yellow there and the buttons still work.
@@ -81,6 +90,17 @@ Open [**Settings → Audio**](audio.png). **Windows default** follows your usual
 1. When idle or paused, click **Test input** and speak. It shows levels for up to 30 seconds without saving audio. During recording, both meters show incoming sound before processing.
 2. **Noise suppression** is on by default to reduce steady fan noise. For a noisy room, enable **Noise gate** and start at **−45 dB**. Raise the threshold toward −35 dB if the fan is still audible in pauses. Lower it toward −55 dB if quiet words disappear. Use **Test with mic** on the Recorder tab to hear the result in a saved clip.
 3. Set game and mic volumes independently from 0 to 150%. The active mix and filters apply to the whole replay when you press **F8**. At 0%, that source is omitted from the save. **Turning off the mic or switching inputs clears the old mic audio from the unsaved replay.** Video and game sound keep rolling. Earlier saves and saves already requested stay unchanged.
+
+### Push to talk
+
+To record your mic only while you hold a key, click the button beside **Push to talk** in [**Settings → Keybinds**](keybinds.png), then press and release that key. Any single key works, and so do the middle and side mouse buttons or a controller button. Use the same one as in Discord if you like. The key still reaches the game and every other app.
+
+- **Nothing you say without the key is kept**, in replays and full recordings. Reclip keeps recording for a fifth of a second after you let go, so the last word isn't cut off.
+- The title bar shows **Push to talk** while the mic is ready. Windows still shows its microphone icon, because the mic stays open to react at once.
+- Choosing a key clears the mic audio that is already in the unsaved replay. It never turns on a mic that is off.
+- The key applies to all games. Remove it to record your mic all the time again.
+- **Test with mic** and **Test input** work without holding the key.
+- If the game runs as administrator, Windows may hide the key from Reclip. Your mic then stays silent in the clip.
 
 ### Add Discord, music or another app
 
@@ -204,6 +224,8 @@ The change applies right away and keeps the replay. Text on the buttons switches
 | --- | --- |
 | F8 by default | Save the replay, or add a bookmark during a full recording. Add more keys, buttons and lengths in Settings |
 | Alt+F8 by default | Start or stop a full recording |
+| F7 by default | Take a screenshot |
+| No key by default | Hold to record your mic, once you choose a [push to talk](#push-to-talk) key |
 | F1 | View and change keybinds |
 | Ctrl+F | Search by game or filename in Clips, or filter Known games and Open windows |
 | Ctrl+D | Toggle favorite on the selected or open clips |

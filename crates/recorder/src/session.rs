@@ -7,13 +7,15 @@ use crate::{
     recording::Tap,
     replay::{AppId, Picture, Replay},
     selection,
+    talk::Gate,
 };
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use reclip_core::{
-    AppSound, AppStatus, Audio, GameWindow, MAX_APPS, MicStatus, Settings, State, log,
+    AppSound, AppStatus, Audio, GameWindow, MAX_APPS, MicStatus, Settings, State, TalkKey,
+    TalkReader, log,
 };
-use reclip_video::{CaptureBorder, EncoderSettings, Event, Target};
+use reclip_video::{CaptureBorder, EncoderSettings, Event, ScreenshotRequest, Target};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -39,10 +41,15 @@ pub struct Session {
     mic_meter: Arc<Meter>,
     meter_enabled: bool,
     mic_device: Option<String>,
+    talk: Talk,
+    screenshot: ScreenshotRequest,
     apps: Vec<AppCapture>,
     app_status: Vec<(String, AppStatus)>,
     apps_checked: Instant,
 }
+
+/// The push to talk key, shared with the thread that reads the microphone.
+type Talk = Arc<Mutex<Option<TalkKey>>>;
 
 /// One running copy of an app that is recorded beside the game.
 struct AppCapture {
@@ -100,6 +107,8 @@ impl Session {
         let meter = game_meter.clone();
         let ring = replay.clone();
         let flag = stop.clone();
+        let screenshot = ScreenshotRequest::default();
+        let asked = screenshot.clone();
 
         let video = thread::Builder::new()
             .name("window-capture".into())
@@ -130,6 +139,9 @@ impl Session {
                                 }
                             }
                         }
+                        Event::Screenshot(result) => {
+                            let _ = control.send(Input::Picture(id, result));
+                        }
                         Event::Started {
                             encoder,
                             hardware,
@@ -152,8 +164,9 @@ impl Session {
                                 && let Some(source) = AudioSource::playback(scope, target.pid)
                             {
                                 audio_started = true;
-                                if let Err(e) = start_audio(
+                                if let Err(e) = start_capture(
                                     id,
+                                    Sink::Playback,
                                     source,
                                     None,
                                     meter.clone(),
@@ -181,7 +194,15 @@ impl Session {
                     }
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    reclip_video::run(target, profile, flag.clone(), border, steady, handler)
+                    reclip_video::run(
+                        target,
+                        profile,
+                        flag.clone(),
+                        border,
+                        steady,
+                        asked,
+                        handler,
+                    )
                 }))
                 .unwrap_or_else(|_| Err(anyhow!("Video capture stopped unexpectedly")));
                 flag.store(true, Ordering::Release);
@@ -201,6 +222,8 @@ impl Session {
             mic_meter: Arc::new(Meter::default()),
             meter_enabled: false,
             mic_device: settings.microphone_device.as_ref().map(|d| d.id.clone()),
+            talk: Arc::new(Mutex::new(settings.talk_key)),
+            screenshot,
             apps: Vec::new(),
             app_status: Vec::new(),
             apps_checked: Instant::now(),
@@ -329,6 +352,21 @@ impl Session {
         }
     }
 
+    /// The next picture arrives as an input of its own.
+    pub fn ask_screenshot(&self) {
+        self.screenshot.ask();
+    }
+
+    pub fn set_push_to_talk(&mut self, key: Option<TalkKey>) {
+        // The microphone thread checks the key again under the same lock, so
+        // nothing it let through before can follow this.
+        let mut replay = self.replay.lock();
+        let old = std::mem::replace(&mut *self.talk.lock(), key);
+        if old.is_none() && key.is_some() {
+            replay.clear_mic();
+        }
+    }
+
     // Only called after the video session starts. Repeated Started events
     // (e.g. a fallback encoder) must not start a second copy of the microphone.
     pub fn set_microphone(&mut self, enabled: bool, tx: &Sender<Input>) -> Option<MicStatus> {
@@ -346,8 +384,9 @@ impl Session {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let result = start_audio(
+        let result = start_capture(
             self.id,
+            Sink::Microphone(self.talk.clone()),
             AudioSource::Microphone,
             self.mic_device.clone(),
             self.mic_meter.clone(),
@@ -394,27 +433,10 @@ impl Drop for Session {
     }
 }
 
-fn start_audio(
-    id: u64,
-    source: AudioSource,
-    device: Option<String>,
-    meter: Arc<Meter>,
-    stop: Arc<AtomicBool>,
-    replay: Weak<Mutex<Replay>>,
-    tx: Sender<Input>,
-) -> Result<()> {
-    let sink = if source == AudioSource::Microphone {
-        Sink::Microphone
-    } else {
-        Sink::Playback
-    };
-    start_capture(id, sink, source, device, meter, stop, replay, tx)
-}
-
 /// Where a capture's sound belongs in the replay.
 enum Sink {
     Playback,
-    Microphone,
+    Microphone(Talk),
     App(AppId),
 }
 
@@ -431,13 +453,13 @@ fn start_capture(
 ) -> Result<()> {
     let name = match sink {
         Sink::Playback => "loopback",
-        Sink::Microphone => "microphone",
+        Sink::Microphone(_) => "microphone",
         Sink::App(_) => "app-loopback",
     };
     thread::Builder::new().name(name.into()).spawn(move || {
         let report = |error: Option<String>| {
             let message = match &sink {
-                Sink::Microphone => Input::Microphone(
+                Sink::Microphone(_) => Input::Microphone(
                     id,
                     stop.clone(),
                     error.map_or(MicStatus::Live, MicStatus::Unavailable),
@@ -450,6 +472,7 @@ fn start_capture(
             let _ = tx.send(message);
         };
         let mut failures = 0_u32;
+        let (mut gate, mut reader) = (Gate::default(), TalkReader::default());
         while !stop.load(Ordering::Acquire) {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 platform::capture_audio(
@@ -457,20 +480,32 @@ fn start_capture(
                     device.as_deref(),
                     &stop,
                     || report(None),
-                    |sound| {
+                    |mut sound| {
                         // Device activation and waits can outlive this session.
                         // Never pin its entire video history on the audio thread.
                         let Some(replay) = replay.upgrade() else {
                             return;
                         };
                         failures = 0;
+                        // Read the key first. Asking a controller can take
+                        // a moment and the replay is needed elsewhere.
+                        let talk = match &sink {
+                            Sink::Microphone(talk) => *talk.lock(),
+                            _ => None,
+                        };
+                        let held = talk.is_some_and(|key| reader.held(key));
+                        if !gate.pass(talk, held, &mut sound) {
+                            return;
+                        }
                         meter.observe(&sound.pcm);
                         // Serialize the final cancellation check with clear_mic.
                         // Even a pending callback cannot restore muted audio.
                         let mut replay = replay.lock();
                         if !stop.load(Ordering::Acquire) {
                             match &sink {
-                                Sink::Microphone => replay.push_mic(sound),
+                                // The key has changed since. Drop this one.
+                                Sink::Microphone(key) if *key.lock() != talk => {}
+                                Sink::Microphone(_) => replay.push_mic(sound),
                                 Sink::Playback => replay.push_sound(sound),
                                 Sink::App(app) => replay.push_app(app, sound),
                             }

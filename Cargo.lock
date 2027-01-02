@@ -4155,6 +4155,7 @@ dependencies = [
  "embed-resource",
  "mp4",
  "parking_lot",
+ "png",
  "reclip-core",
  "reclip-media",
  "reclip-video",

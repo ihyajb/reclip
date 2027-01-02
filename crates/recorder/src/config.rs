@@ -73,11 +73,9 @@ pub fn load(path: &Path) -> Result<Preferences> {
         settings.shortcuts = list;
     }
     settings.shortcuts = valid_shortcuts(&settings.shortcuts);
-    // Settings saved before full recording can already use Alt+F8 for
-    // replays. Preserve that action without claiming another global key.
-    settings.record_key = settings
-        .record_key
-        .filter(|key| !key.saves_replay(&settings.shortcuts));
+    // Settings saved before full recordings or screenshots can already use
+    // Alt+F8 or F7. Preserve that action without claiming another global key.
+    settings.settle_keys();
     settings.custom_quality = settings.custom_quality.clamped();
     settings.apps = sound_apps(&settings.apps)?;
     settings.buffer_seconds = settings.buffer_seconds.clamp(MIN_SECONDS, MAX_SECONDS);
@@ -91,6 +89,10 @@ pub fn load(path: &Path) -> Result<Preferences> {
     ensure!(
         settings.folder.is_absolute(),
         "The clips folder must be an absolute path"
+    );
+    ensure!(
+        settings.screenshot_folder.is_absolute(),
+        "The screenshots folder must be an absolute path"
     );
     let mut games: Vec<String> = Vec::new();
     for entry in &settings.games {
@@ -138,7 +140,7 @@ pub fn store_json(path: &Path, config: &impl Serialize) -> Result<()> {
 }
 
 pub fn check_folder(folder: &Path) -> Result<()> {
-    ensure!(folder.is_absolute(), "Choose an absolute path for clips");
+    ensure!(folder.is_absolute(), "Choose a folder with a full path");
     fs::create_dir_all(folder).with_context(|| format!("Cannot open {}", folder.display()))?;
     // Test creation on the chosen volume. Do not move/delete existing clips.
     let probe = tempfile::Builder::new()
@@ -418,7 +420,8 @@ mod tests {
             let pref = load(&path).unwrap();
             assert_eq!(pref.settings.record_key, None);
             let binds = pref.settings.binds();
-            assert_eq!(binds.len(), 1);
+            assert_eq!(binds.len(), 2);
+            assert_eq!(binds[1].action, Action::Screenshot);
             assert_eq!(binds[0].trigger, Trigger::ALT_F8);
             assert_eq!(binds[0].action, Action::Save(seconds));
             store(&path, &pref).unwrap();
@@ -433,6 +436,44 @@ mod tests {
         let settings = load(&path).unwrap().settings;
         assert_eq!(settings.record_key, Some("F9".parse().unwrap()));
         assert_eq!(settings.binds()[1].action, Action::Record);
+    }
+
+    #[test]
+    fn upgrading_keeps_f7_for_whatever_used_it_before_screenshots() {
+        use reclip_core::{Action, Trigger};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        for (json, action) in [
+            (r#"{"save_key":"F7"}"#, Action::Save(None)),
+            (r#"{"record_key":"F7"}"#, Action::Record),
+            (r#"{"save_key":"F8"}"#, Action::Screenshot),
+        ] {
+            fs::write(&path, json).unwrap();
+            let pref = load(&path).unwrap();
+            let bind = pref.settings.binds().into_iter();
+            let owner = bind.filter(|bind| bind.trigger == Trigger::F7);
+            assert_eq!(owner.map(|b| b.action).collect::<Vec<_>>(), [action]);
+            assert!(!pref.settings.keys_clash());
+            // An earlier version never asked for push to talk.
+            assert_eq!(pref.settings.talk_key, None);
+            store(&path, &pref).unwrap();
+            assert_eq!(load(&path).unwrap(), pref);
+        }
+        fs::write(&path, r#"{"talk_key":"left alt","screenshot_key":"F9"}"#).unwrap();
+        let mut pref = load(&path).unwrap();
+        assert_eq!(pref.settings.talk_key, Some("Left Alt".parse().unwrap()));
+        pref.settings.screenshot_folder = root.path().join("Shots");
+        store(&path, &pref).unwrap();
+        assert_eq!(load(&path).unwrap(), pref);
+        for bad in [
+            r#"{"talk_key":"Enter"}"#,
+            r#"{"screenshot_key":"W"}"#,
+            r#"{"screenshot_folder":"Shots"}"#,
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(load(&path).is_err(), "{bad}");
+        }
     }
 
     #[test]

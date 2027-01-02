@@ -111,12 +111,19 @@ impl Gallery {
         self.copying = true;
         cx.spawn(async move |view, cx| {
             let count = paths.len();
+            let video = |path: &PathBuf| path.extension().is_some_and(|e| e == "mp4");
+            let what = if paths.iter().all(video) {
+                "MP4"
+            } else {
+                "File"
+            };
             let result = copy_paths(paths, before).await;
             let _ = view.update(cx, |app, cx| {
                 app.copying = false;
                 match result {
                     Ok(()) if count == 1 => {
-                        app.show("MP4 copied. Paste it with Ctrl+V.", None, false, cx)
+                        let message = format!("{what} copied. Paste it with Ctrl+V.");
+                        app.show(message, None, false, cx)
                     }
                     Ok(()) => {
                         let message = format!("{count} MP4s copied. Paste them with Ctrl+V.");

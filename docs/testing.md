@@ -130,6 +130,26 @@ If the game fails to record, check whether the built-in test works, whether Wind
 7. Change the recording volumes in an active session and verify that the new settings apply to the entire next save. Check that 0% mic volume omits the mic track even if separate tracks are on. Restoring the level can bring back buffered input. **Mic off** discards that input instead.
 8. Open a clip with one audio track. The note above the timeline should match your settings: separate tracks off, on with one source, or on with two. Close it and restart Reclip. It should stay hidden until you turn separate tracks off and on. Silent clips should never show it.
 
+### Check push to talk
+
+1. Choose a key under **Settings → Keybinds → Push to talk**. Try a letter, **Left Alt**, **Caps Lock**, a side mouse button and a controller button. Each should appear after you let go. A key that saves, records or takes screenshots should be refused.
+2. Record a game. Say one sentence without the key and one while holding it, then press **F8**. Only the second should be in the clip, without a click at either end and with its last word complete. Check that the game and voice chat still react to the key. Repeat during a full recording.
+3. Talk without a key set, then choose one and save. The earlier words should be gone. Remove the key and check that the mic records all the time again. Turn the mic off and check that holding the key records nothing.
+4. Run **Test with mic** with a key set. Your voice should be audible without holding it.
+
+## Check screenshots
+
+1. Press **F7** in a game larger than your clip quality. Check the confirmation and the picture, its size, colors and folder. Repeat during a full recording, in a paused game that stands still and in a fullscreen OpenGL game.
+2. Press it several times quickly. Each file should be complete and have its own name. The replay should have no gap.
+3. Choose another folder while recording and take one more. Minimize the game and press **F7** in another program. That program should get the key.
+
+These tests need a desktop. They open small windows and check the size, folder and unbroken replay.
+
+```powershell
+cargo test --locked -p reclip-video -- --ignored --test-threads 1 a_screenshot
+cargo test --locked -p reclip-recorder -- --ignored --test-threads 1 a_screenshot
+```
+
 ## Check detection, startup and feedback
 
 - Try an [included game](games.md) and one you add yourself. Verify that an edited Preview 6 list survives the upgrade. **Add missing games** should restore the defaults without duplicating the existing names.

@@ -1,6 +1,8 @@
+use std::path::Path;
+
 use gpui::{
-    Context, Div, ElementId, Entity, FontWeight, PathPromptOptions, Role, ScrollStrategy, Toggled,
-    Window, div, prelude::*, px, relative, rgb, uniform_list,
+    Context, Div, ElementId, Entity, FontWeight, PathPromptOptions, Role, ScrollStrategy,
+    SharedString, Toggled, Window, div, prelude::*, px, relative, rgb, uniform_list,
 };
 use reclip_core::{
     Audio, Command, CustomQuality, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Quality, State,
@@ -514,9 +516,20 @@ impl Gallery {
             )
     }
 
-    pub(super) fn mic_hint(&self) -> &'static str {
+    pub(super) fn mic_hint(&self) -> SharedString {
         let settings = &self.snapshot.settings;
-        match &self.snapshot.microphone {
+        if let Some(key) = settings.push_to_talk()
+            && matches!(
+                self.snapshot.microphone,
+                MicStatus::Starting | MicStatus::Live
+            )
+        {
+            return format!(
+                "Hold {key} to record your mic. Click to turn it off and clear its audio from the unsaved replay."
+            )
+            .into();
+        }
+        let text = match &self.snapshot.microphone {
             _ if settings.audio == Audio::Off => {
                 "Audio is off. Choose Game or All apps in Settings to use your mic."
             }
@@ -530,7 +543,8 @@ impl Gallery {
             MicStatus::Starting | MicStatus::Live => {
                 "Turn off your mic and clear its audio from the unsaved replay. Video and game audio stay in the buffer."
             }
-        }
+        };
+        text.into()
     }
 
     /// A way to fix a blocked microphone, shown only when there is a problem.
@@ -687,7 +701,35 @@ impl Gallery {
     }
 
     pub(super) fn storage(&self, cx: &mut Context<Self>) -> Div {
-        let folder = self.snapshot.settings.folder.display().to_string();
+        let folder = &self.snapshot.settings.folder;
+        self.folder_row(
+            "Clips folder",
+            folder,
+            small("browse-output", "Open clips folder", Icon::Folder)
+                .on_click(cx.listener(|app, _, _, cx| app.open_folder(None, cx))),
+            action("change-folder", "Change clips folder", false)
+                .on_click(cx.listener(|app, _, _, cx| app.pick_path(Pick::Folder, cx))),
+        )
+    }
+
+    pub(super) fn screenshot_storage(&self, cx: &mut Context<Self>) -> Div {
+        let folder = &self.snapshot.settings.screenshot_folder;
+        self.folder_row(
+            "Screenshots folder",
+            folder,
+            small(
+                "browse-screenshots",
+                "Open screenshots folder",
+                Icon::Folder,
+            )
+            .on_click(cx.listener(|app, _, _, cx| app.open_screenshots(cx))),
+            action("change-screenshots", "Change screenshots folder", false)
+                .on_click(cx.listener(|app, _, _, cx| app.pick_path(Pick::Screenshots, cx))),
+        )
+    }
+
+    fn folder_row(&self, name: &'static str, folder: &Path, open: Button, change: Button) -> Div {
+        let folder = folder.display().to_string();
         row()
             .flex_shrink_0()
             .gap(px(8.))
@@ -696,26 +738,17 @@ impl Gallery {
                     .flex_1()
                     .min_w(px(0.))
                     .gap(px(4.))
-                    .child(title("Clips folder"))
+                    .child(title(name))
                     .child(
                         muted(folder.clone())
                             .truncate()
                             .text_ellipsis_middle()
-                            .id("path")
+                            .id(name)
                             .tooltip(hint(folder)),
                     ),
             )
-            .child(
-                small("browse-output", "Open clips folder", Icon::Folder)
-                    .on_click(cx.listener(|app, _, _, cx| app.open_folder(None, cx))),
-            )
-            .child(
-                action("change-folder", "Change clips folder", false)
-                    .h(px(32.))
-                    .px(px(12.))
-                    .child("Change")
-                    .on_click(cx.listener(|app, _, _, cx| app.pick_path(Pick::Folder, cx))),
-            )
+            .child(open)
+            .child(change.h(px(32.)).px(px(12.)).child("Change"))
     }
 
     pub(super) fn games(&self, cx: &mut Context<Self>) -> Div {
@@ -1164,8 +1197,8 @@ impl Gallery {
     }
 
     pub(super) fn pick_path(&mut self, pick: Pick, cx: &mut Context<Self>) {
-        let program = pick != Pick::Folder;
-        if !program && self.saving_library {
+        let program = matches!(pick, Pick::Game | Pick::App);
+        if pick == Pick::Folder && self.saving_library {
             self.show(
                 "Saving your library. Try changing folders again in a moment.",
                 None,
@@ -1182,7 +1215,7 @@ impl Gallery {
                 match pick {
                     Pick::Game => "Add game",
                     Pick::App => "Add app",
-                    Pick::Folder => "Use folder",
+                    Pick::Folder | Pick::Screenshots => "Use folder",
                 }
                 .into(),
             ),
@@ -1194,7 +1227,9 @@ impl Gallery {
                     let Some(path) = paths.into_iter().next() else {
                         return;
                     };
-                    if !program {
+                    if pick == Pick::Screenshots {
+                        app.send(Command::SetScreenshotFolder(path), cx);
+                    } else if !program {
                         app.send(Command::SetFolder(path), cx);
                     } else if path
                         .extension()
@@ -1239,6 +1274,7 @@ pub(super) enum Pick {
     Game,
     App,
     Folder,
+    Screenshots,
 }
 
 fn with_extension(name: &str) -> Option<String> {

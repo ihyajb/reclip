@@ -81,8 +81,8 @@ fn clean_stage(folder: &Path, now: SystemTime) -> io::Result<usize> {
 }
 
 /// Run away from the controller. A clips folder can be on a slow drive.
-pub fn start(folder: &Path, tx: Sender<Input>) {
-    let folder = folder.to_owned();
+pub fn start(folder: &Path, screenshots: &Path, tx: Sender<Input>) {
+    let (folder, screenshots) = (folder.to_owned(), screenshots.to_owned());
     let _ = std::thread::Builder::new()
         .name("leftovers".into())
         .spawn(move || {
@@ -93,9 +93,10 @@ pub fn start(folder: &Path, tx: Sender<Input>) {
             }
             let now = SystemTime::now();
             let clips = clean(&folder, ".part", now);
+            let pictures = clean(&screenshots, ".png.part", now);
             // Precise trims stage their input in system temp.
             let temp = clean(&std::env::temp_dir(), ".mp4", now);
-            let removed = clips.unwrap_or(0) + temp.unwrap_or(0);
+            let removed = [clips, pictures, temp].into_iter().flatten().sum::<usize>();
             if removed > 0 {
                 reclip_core::log::write(format_args!("Removed {removed} unfinished files"));
             }

@@ -1,5 +1,5 @@
 //! Choose the keys, mouse buttons and controller combinations that save a
-//! replay or start and stop a full recording. While one is being chosen the
+//! replay, record, take a screenshot or open the microphone. While one is being chosen the
 //! recorder lets go of its own keys, so one that is already in use can still be
 //! pressed here.
 use std::time::Duration;
@@ -10,7 +10,7 @@ use gpui::{
 };
 use reclip_core::{
     Command, MAX_SHORTCUTS, Modifiers, MouseButton as Button, SAVE_LENGTHS, Settings, Shortcut,
-    Trigger, pads::Pads,
+    TalkKey, TalkReader, Trigger, pads::Pads,
 };
 
 use crate::{Gallery, theme::*};
@@ -23,14 +23,16 @@ pub(super) enum Target {
     Save(usize),
     NewSave,
     Record,
+    Screenshot,
+    Talk,
 }
 
 pub(super) struct Listening {
     target: Target,
     /// Why the last press can't be used.
     problem: Option<&'static str>,
-    // Stops reading controllers when dropped.
-    _pads: Task<()>,
+    // Stops reading controllers and held keys when dropped.
+    _reader: Task<()>,
 }
 
 /// Buttons go down one after another. Take the most that were held together
@@ -47,6 +49,30 @@ impl Chord {
         // Wait for the rest to come up before starting again.
         let chord = std::mem::replace(&mut self.0, 0);
         (chord != 0).then_some(chord)
+    }
+}
+
+/// What the reader found while listening.
+enum Heard {
+    Chord(u16),
+    /// Any single key can open the mic, even one that sends no key press.
+    Held(TalkKey),
+}
+
+/// Take the first key once everything is up again. Its release must not do
+/// something else in the gallery.
+#[derive(Default)]
+struct Single(Option<TalkKey>);
+
+impl Single {
+    fn update(&mut self, down: Option<TalkKey>) -> Option<TalkKey> {
+        match down {
+            Some(key) => {
+                self.0.get_or_insert(key);
+                None
+            }
+            None => self.0.take(),
+        }
     }
 }
 
@@ -106,19 +132,46 @@ fn replace(
 }
 
 /// What the recorder should change for a pressed shortcut. One trigger can't
-/// both save and record.
+/// do two things.
 fn assign(settings: &Settings, target: Target, trigger: Trigger) -> Result<Command, &'static str> {
-    const TAKEN: &str = "Another keybind already uses that.";
+    let mut changed = settings.clone();
     let list = &settings.shortcuts;
-    let row = match target {
-        Target::Record if trigger.saves_replay(list) => return Err(TAKEN),
-        Target::Record => return Ok(Command::SetRecordKey(Some(trigger))),
-        _ if settings.record_key == Some(trigger) => return Err(TAKEN),
-        Target::Save(row) => Some(row),
-        Target::NewSave => None,
-    };
     let length = new_length(list, settings.buffer_seconds);
-    replace(list, row, trigger, length).map(Command::SetShortcuts)
+    let command = match target {
+        Target::Record => {
+            changed.record_key = Some(trigger);
+            Command::SetRecordKey(Some(trigger))
+        }
+        Target::Screenshot => {
+            changed.screenshot_key = Some(trigger);
+            Command::SetScreenshotKey(Some(trigger))
+        }
+        Target::Save(_) | Target::NewSave => {
+            let row = match target {
+                Target::Save(row) => Some(row),
+                _ => None,
+            };
+            changed.shortcuts = replace(list, row, trigger, length)?;
+            Command::SetShortcuts(changed.shortcuts.clone())
+        }
+        Target::Talk => return Err("Hold one key for push to talk."),
+    };
+    allowed(&changed, command)
+}
+
+fn assign_talk(settings: &Settings, key: TalkKey) -> Result<Command, &'static str> {
+    let changed = Settings {
+        talk_key: Some(key),
+        ..settings.clone()
+    };
+    allowed(&changed, Command::SetTalkKey(Some(key)))
+}
+
+fn allowed(changed: &Settings, command: Command) -> Result<Command, &'static str> {
+    if changed.keys_clash() {
+        return Err("Another keybind already uses that.");
+    }
+    Ok(command)
 }
 
 /// A second shortcut is most useful for a shorter clip.
@@ -134,32 +187,45 @@ impl Gallery {
         let reader = cx.background_executor().spawn(async move {
             let mut pads: Pads = Default::default();
             let mut held: [Chord; 4] = Default::default();
+            let mut single = Single::default();
             // A button that is already down belongs to something else.
             let mut idle = false;
             loop {
                 timer.timer(Duration::from_millis(16)).await;
                 let now = pads.held();
+                let down = (target == Target::Talk).then(TalkReader::pressed).flatten();
                 if !idle {
-                    idle = now == [0; 4];
+                    idle = now == [0; 4] && down.is_none();
                     continue;
+                }
+                if let Some(key) = single.update(down)
+                    && send.send(Heard::Held(key)).await.is_err()
+                {
+                    return;
                 }
                 for (pad, buttons) in held.iter_mut().zip(now) {
                     if let Some(chord) = pad.update(buttons) {
                         idle = false;
-                        if send.send(chord).await.is_err() {
+                        if send.send(Heard::Chord(chord)).await.is_err() {
                             return;
                         }
                     }
                 }
             }
         });
-        let pads = cx.spawn(async move |view, cx| {
+        let reader = cx.spawn(async move |view, cx| {
             let _reader = reader;
-            while let Ok(chord) = chords.recv().await {
-                if view
-                    .update(cx, |app, cx| app.hear(Trigger::pad(chord), cx))
-                    .is_err()
-                {
+            while let Ok(heard) = chords.recv().await {
+                let updated = view.update(cx, |app, cx| match heard {
+                    Heard::Held(key) => app.hear_talk(key, cx),
+                    Heard::Chord(chord) if target == Target::Talk => {
+                        if let Some(key) = TalkKey::pad(chord) {
+                            app.hear_talk(key, cx);
+                        }
+                    }
+                    Heard::Chord(chord) => app.hear(Trigger::pad(chord), cx),
+                });
+                if updated.is_err() {
                     return;
                 }
             }
@@ -167,7 +233,7 @@ impl Gallery {
         self.listening = Some(Listening {
             target,
             problem: None,
-            _pads: pads,
+            _reader: reader,
         });
         self.send(Command::EditShortcuts(true), cx);
         cx.notify();
@@ -187,6 +253,12 @@ impl Gallery {
         }
         if event.keystroke.key == "escape" {
             self.stop_listening(cx);
+        } else if self.listening_for(Target::Talk) {
+            // The reader takes the key once it is released.
+            if matches!(event.keystroke.key.as_str(), "enter" | "backspace") {
+                let problem = "Reclip can't use that key. Try another one.";
+                self.settle(Err(problem), cx);
+            }
         } else if !event.is_held {
             self.hear(key_trigger(event), cx);
         }
@@ -205,19 +277,35 @@ impl Gallery {
             MouseButton::Navigate(NavigationDirection::Forward) => Button::Forward,
             _ => return,
         };
-        if self.listening.is_some() {
+        if self.listening_for(Target::Talk) {
+            cx.stop_propagation();
+        } else if self.listening.is_some() {
             self.hear(Ok(Trigger::Mouse(button, held(&event.modifiers))), cx);
             cx.stop_propagation();
         }
     }
 
     fn hear(&mut self, pressed: Pressed, cx: &mut Context<Self>) {
-        let Some(listening) = &mut self.listening else {
+        let Some(listening) = &self.listening else {
             return;
         };
         let settings = &self.snapshot.settings;
         let target = listening.target;
-        match pressed.and_then(|trigger| assign(settings, target, trigger)) {
+        let change = pressed.and_then(|trigger| assign(settings, target, trigger));
+        self.settle(change, cx);
+    }
+
+    fn hear_talk(&mut self, key: TalkKey, cx: &mut Context<Self>) {
+        let change = assign_talk(&self.snapshot.settings, key);
+        self.settle(change, cx);
+    }
+
+    /// Use what was pressed, or say why it can't be and keep listening.
+    fn settle(&mut self, change: Result<Command, &'static str>, cx: &mut Context<Self>) {
+        let Some(listening) = &mut self.listening else {
+            return;
+        };
+        match change {
             Ok(command) => {
                 self.send(command, cx);
                 self.stop_listening(cx);
@@ -241,9 +329,20 @@ impl Gallery {
         trigger: Option<Trigger>,
         cx: &mut Context<Self>,
     ) -> crate::theme::Button {
-        let listening = self.listening_for(target);
         let name = trigger.map_or_else(|| "Not set".into(), |t| t.to_string());
         let busy = trigger.is_some_and(|t| self.snapshot.busy_shortcuts.contains(&t));
+        self.chooser(id, target, name, busy, cx)
+    }
+
+    fn chooser(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        target: Target,
+        name: String,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> crate::theme::Button {
+        let listening = self.listening_for(target);
         let label = if listening {
             "Press a key…".to_owned()
         } else {
@@ -352,7 +451,7 @@ impl Gallery {
         let list = &self.snapshot.settings.shortcuts;
         let adding = self.listening_for(Target::NewSave);
         let note = self.key_note(
-            |target| target != Target::Record,
+            |target| matches!(target, Target::Save(_) | Target::NewSave),
             list.iter().map(|s| s.trigger),
             if list.is_empty() {
                 "Without a keybind, use Save replay in the gallery or tray.".into()
@@ -422,6 +521,99 @@ impl Gallery {
             .when(alert, |t| t.text_color(rgb(ALERT)))
     }
 
+    /// A heading, one key with its use and a button that removes it.
+    fn single_key(
+        &self,
+        heading: &'static str,
+        key: crate::theme::Button,
+        about: &'static str,
+        remove: Option<crate::theme::Button>,
+        note: Div,
+    ) -> Div {
+        column()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .child(row().h(px(28.)).child(title(heading)))
+            .child(
+                row()
+                    .h(px(34.))
+                    .gap(px(10.))
+                    .child(key)
+                    .child(muted(about).text_size(px(12.)))
+                    .child(spacer())
+                    .children(remove),
+            )
+            .child(note)
+    }
+
+    fn remove_key(
+        &self,
+        id: &'static str,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) -> crate::theme::Button {
+        small(id, "Remove this keybind", Icon::Close).on_click(cx.listener(move |app, _, _, cx| {
+            app.stop_listening(cx);
+            app.send(command.clone(), cx);
+        }))
+    }
+
+    fn screenshot_keybind(&self, cx: &mut Context<Self>) -> Div {
+        let key = self.snapshot.settings.screenshot_key;
+        let note = self.key_note(
+            |target| target == Target::Screenshot,
+            key.into_iter(),
+            "Saves a PNG at the game's own size. Choose its folder in Storage.".into(),
+        );
+        self.single_key(
+            "Screenshot",
+            self.key_button("screenshot-key", Target::Screenshot, key, cx),
+            "Save a picture of the game",
+            key.map(|_| {
+                let remove = Command::SetScreenshotKey(None);
+                self.remove_key("remove-screenshot-key", remove, cx)
+            }),
+            note,
+        )
+    }
+
+    fn talk_keybind(&self, cx: &mut Context<Self>) -> Div {
+        let settings = &self.snapshot.settings;
+        let key = settings.talk_key;
+        let problem = self
+            .listening
+            .as_ref()
+            .filter(|l| l.target == Target::Talk)
+            .map(|l| l.problem);
+        let (note, alert) = match (problem, key) {
+            (Some(Some(problem)), _) => (problem.to_owned(), true),
+            (Some(None), _) => (
+                "Press and release any key, side mouse button or controller button. Esc cancels."
+                    .into(),
+                false,
+            ),
+            (None, Some(_)) if !settings.mic_enabled() => (
+                "Your mic is off, so nothing is recorded from it.".into(),
+                false,
+            ),
+            (None, Some(key)) => (
+                format!("Your mic is recorded only while you hold {key}. The game still gets it."),
+                false,
+            ),
+            (None, None) => ("Without a key, your mic is always recorded.".into(), false),
+        };
+        let name = key.map_or_else(|| "Not set".into(), |key| key.to_string());
+        self.single_key(
+            "Push to talk",
+            self.chooser("talk-key", Target::Talk, name, false, cx),
+            "Hold to record your mic",
+            key.map(|_| self.remove_key("remove-talk-key", Command::SetTalkKey(None), cx)),
+            muted(note)
+                .text_size(px(12.))
+                .when(alert, |t| t.text_color(rgb(ALERT))),
+        )
+    }
+
     fn record_keybind(&self, cx: &mut Context<Self>) -> Div {
         let settings = &self.snapshot.settings;
         let key = settings
@@ -441,28 +633,13 @@ impl Gallery {
                 )
             },
         );
-        column()
-            .flex_shrink_0()
-            .gap(px(8.))
-            .child(row().h(px(28.)).child(title("Full recording")))
-            .child(
-                row()
-                    .h(px(34.))
-                    .gap(px(10.))
-                    .child(self.key_button("record-key", Target::Record, key, cx))
-                    .child(muted("Start and stop").text_size(px(12.)))
-                    .child(spacer())
-                    .when(key.is_some(), |r| {
-                        r.child(
-                            small("remove-record-key", "Remove this keybind", Icon::Close)
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.stop_listening(cx);
-                                    app.send(Command::SetRecordKey(None), cx);
-                                })),
-                        )
-                    }),
-            )
-            .child(note)
+        self.single_key(
+            "Full recording",
+            self.key_button("record-key", Target::Record, key, cx),
+            "Start and stop",
+            key.map(|_| self.remove_key("remove-record-key", Command::SetRecordKey(None), cx)),
+            note,
+        )
     }
 
     pub(super) fn keybinds(&self, compact: bool, cx: &mut Context<Self>) -> crate::theme::Button {
@@ -490,6 +667,8 @@ impl Gallery {
             .py(px(if compact { 12. } else { 21. }))
             .child(self.save_shortcuts(cx))
             .child(self.record_keybind(cx))
+            .child(self.screenshot_keybind(cx))
+            .child(self.talk_keybind(cx))
             .child(
                 muted(
                     "These work in the game, only while Reclip is capturing. \
@@ -592,12 +771,35 @@ mod tests {
             let change = assign(&settings, Target::Record, key.unwrap());
             assert_eq!(change, Ok(Command::SetRecordKey(key)));
         }
+        // F7 takes screenshots, and push to talk can't share a key either.
+        assert!(assign(&settings, Target::NewSave, Trigger::F7).is_err());
+        assert!(assign(&settings, Target::Record, Trigger::F7).is_err());
+        assert!(assign(&settings, Target::Screenshot, Trigger::F8).is_err());
+        let change = assign(&settings, Target::Screenshot, f9);
+        assert_eq!(change, Ok(Command::SetScreenshotKey(Some(f9))));
+        let talk = |key: &str| assign_talk(&settings, key.parse().unwrap());
+        assert!(talk("F8").is_err() && talk("F7").is_err() && talk("V").is_ok());
+        let held = Settings {
+            talk_key: Some("F9".parse().unwrap()),
+            ..settings.clone()
+        };
+        assert!(assign(&held, Target::NewSave, f9).is_err());
         settings.record_key = None;
         let list = vec![entry("Alt+F8", None)];
         assert_eq!(
             assign(&settings, Target::Save(0), Trigger::ALT_F8),
             Ok(Command::SetShortcuts(list))
         );
+    }
+
+    #[test]
+    fn a_held_key_counts_once_everything_is_released() {
+        let [alt, v] = ["Left Alt", "V"].map(|key| key.parse::<TalkKey>().unwrap());
+        let mut single = Single::default();
+        let steps = [None, Some(alt), Some(alt), Some(v)];
+        assert!(steps.iter().all(|&down| single.update(down).is_none()));
+        assert_eq!(single.update(None), Some(alt));
+        assert_eq!(single.update(None), None);
     }
 
     #[test]

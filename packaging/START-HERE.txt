@@ -30,6 +30,9 @@ Check your mic
   volumes separately. Filters and levels apply when you press F8. A source
   at 0% is left out of the file. To discard buffered mic audio, use Mic off.
 
+  To record your mic only while you hold a key, set Push to talk in
+  Settings > Keybinds. The key still reaches the game and voice chat.
+
   To try it, choose Test with mic in Settings > Recorder while idle or
   paused. Speak for five seconds with the test window visible. Play the
   saved MP4 to check your voice and the quiet test tone. If your voice
@@ -75,6 +78,9 @@ Record
   bookmark instead. The video goes straight to your clips folder, about
   5.5 GB an hour on Balanced. After a crash Reclip repairs it at the next
   start. Automatic cleanup never touches these recordings.
+
+  F7 saves a screenshot of the game to Pictures\Reclip. Change the folder in
+  Settings > Storage and the key in Settings > Keybinds.
 
   F1 shows keybinds. Add several for saving, each with its own length,
   such as F8 for the full replay and Alt+F10 for 30 seconds. Middle and

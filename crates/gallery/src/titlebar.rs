@@ -143,13 +143,16 @@ impl Gallery {
             })
     }
 
-    fn mic_button(&self, cx: &mut Context<Self>) -> Button {
+    fn mic_button(&self, tight: bool, cx: &mut Context<Self>) -> Button {
         let settings = &self.snapshot.settings;
         let enabled = settings.mic_enabled();
         let (label, color) = match &self.snapshot.microphone {
             _ if !enabled => ("Mic off", MUTED),
             MicStatus::Inactive => ("Mic on", TEXT),
             MicStatus::Starting => ("Mic…", MUTED),
+            MicStatus::Live if settings.talk_key.is_some() => {
+                (if tight { "PTT" } else { "Push to talk" }, TEXT)
+            }
             MicStatus::Live => ("Mic live", TEXT),
             MicStatus::Unavailable(_) => ("Mic error", ALERT),
         };
@@ -163,7 +166,7 @@ impl Gallery {
             .hover(|s| s.bg(rgb(HOVER)))
             .child(icon(if enabled { Icon::Mic } else { Icon::MicOff }, 16.).text_color(rgb(color)))
             .child(label)
-            .aria_description(description)
+            .aria_description(description.clone())
             .tooltip(hint(description))
             .when(settings.audio == Audio::Off, |b| {
                 b.on_click(cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Audio), w, cx)))
@@ -417,7 +420,7 @@ impl Gallery {
                         })),
                 )
             })
-            .child(self.mic_button(cx))
+            .child(self.mic_button(width - sidebar < 660., cx))
             .child(self.record_button(width - sidebar >= 920., cx))
             .child(
                 action("save", save_label, ready && editor.is_none())

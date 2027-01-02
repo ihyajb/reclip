@@ -1,8 +1,10 @@
-//! Global shortcuts that save a replay while capturing. Settings store them as
+//! Global shortcuts that save a replay, record or take a screenshot. Settings store them as
 //! readable text such as `Alt+F10`, `Mouse 4` or `Pad View+RB`.
 use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
+
+use crate::TalkKey;
 
 pub const MAX_SHORTCUTS: usize = 6;
 /// Offered in the gallery beside the whole replay.
@@ -40,6 +42,7 @@ pub enum Action {
     Save(Option<u32>),
     /// Start or stop a full recording.
     Record,
+    Screenshot,
 }
 
 impl Action {
@@ -47,6 +50,7 @@ impl Action {
         match self {
             Self::Save(seconds) => crate::Command::Save(seconds),
             Self::Record => crate::Command::ToggleRecording,
+            Self::Screenshot => crate::Command::Screenshot,
         }
     }
 }
@@ -69,13 +73,43 @@ impl crate::Settings {
             trigger,
             action: Action::Record,
         });
+        let screenshot = self.screenshot_key.map(|trigger| Bind {
+            trigger,
+            action: Action::Screenshot,
+        });
         let mut binds: Vec<Bind> = Vec::new();
-        for bind in saves.chain(record) {
+        for bind in saves.chain(record).chain(screenshot) {
             if binds.iter().all(|known| known.trigger != bind.trigger) {
                 binds.push(bind);
             }
         }
         binds
+    }
+
+    /// Whether one key would do two things.
+    pub fn keys_clash(&self) -> bool {
+        let binds = self.binds();
+        let chosen = self.shortcuts.len()
+            + usize::from(self.record_key.is_some())
+            + usize::from(self.screenshot_key.is_some());
+        let talk = |key: TalkKey| binds.iter().any(|bind| key.clashes(bind.trigger));
+        binds.len() != chosen || self.talk_key.is_some_and(talk)
+    }
+
+    /// Let go of keys that clash, for example because a new version brought
+    /// its own default for one already in use. Saving comes first.
+    pub fn settle_keys(&mut self) {
+        let binds = self.binds();
+        let keeps = |action| binds.iter().any(|bind| bind.action == action);
+        if !keeps(Action::Record) {
+            self.record_key = None;
+        }
+        if !keeps(Action::Screenshot) {
+            self.screenshot_key = None;
+        }
+        self.talk_key = self
+            .talk_key
+            .filter(|key| binds.iter().all(|bind| !key.clashes(bind.trigger)));
     }
 }
 
@@ -102,7 +136,7 @@ pub struct Modifiers {
 
 /// A Windows virtual key that Reclip can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Key(u8);
+pub struct Key(pub(crate) u8);
 
 impl Key {
     pub fn code(self) -> u8 {
@@ -127,7 +161,7 @@ pub enum Trigger {
 }
 
 /// Keys that games and typing rarely need on their own.
-const STANDALONE: &[(&str, u8)] = &[
+pub(crate) const STANDALONE: &[(&str, u8)] = &[
     ("F1", 0x70),
     ("F2", 0x71),
     ("F3", 0x72),
@@ -171,7 +205,7 @@ const STANDALONE: &[(&str, u8)] = &[
 
 /// A registered key never reaches the game or a text field. These need Ctrl
 /// or Alt so ordinary typing and movement keep working.
-const COMBINED: &[(&str, u8)] = &[
+pub(crate) const COMBINED: &[(&str, u8)] = &[
     ("Delete", 0x2e),
     ("Up", 0x26),
     ("Down", 0x28),
@@ -216,7 +250,7 @@ const COMBINED: &[(&str, u8)] = &[
 ];
 
 /// XInput button bits in the order they are shown.
-const PAD: &[(&str, u16)] = &[
+pub(crate) const PAD: &[(&str, u16)] = &[
     ("View", 0x0020),
     ("Menu", 0x0010),
     ("LB", 0x0100),
@@ -233,7 +267,7 @@ const PAD: &[(&str, u16)] = &[
     ("Y", 0x8000),
 ];
 
-const MOUSE: &[(&str, MouseButton)] = &[
+pub(crate) const MOUSE: &[(&str, MouseButton)] = &[
     ("Middle mouse", MouseButton::Middle),
     ("Mouse 4", MouseButton::Back),
     ("Mouse 5", MouseButton::Forward),
@@ -246,7 +280,7 @@ fn squeeze(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn find<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
+pub(crate) fn find<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
     let name = squeeze(name);
     table
         .iter()
@@ -257,6 +291,16 @@ fn find<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
 impl Trigger {
     pub const F8: Self = Self::Key(
         Key(0x77),
+        Modifiers {
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+    );
+
+    /// Takes a screenshot unless the user picks another key.
+    pub const F7: Self = Self::Key(
+        Key(0x76),
         Modifiers {
             ctrl: false,
             alt: false,
@@ -497,5 +541,31 @@ mod tests {
             .collect();
         assert_eq!(valid_shortcuts(&many).len(), MAX_SHORTCUTS);
         assert!(valid_shortcuts(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_key_has_one_job_and_saving_comes_first() {
+        let mut settings = crate::Settings::default();
+        assert!(!settings.keys_clash());
+        let actions = |settings: &crate::Settings| -> Vec<_> {
+            settings.binds().iter().map(|b| b.action).collect()
+        };
+        let all = [Action::Save(None), Action::Record, Action::Screenshot];
+        assert_eq!(actions(&settings), all);
+        // Someone may have used F7 before screenshots existed.
+        settings.record_key = Some(Trigger::F7);
+        assert!(settings.keys_clash());
+        settings.settle_keys();
+        assert_eq!(settings.record_key, Some(Trigger::F7));
+        assert_eq!(settings.screenshot_key, None);
+        assert!(!settings.keys_clash());
+        settings.shortcuts.push(Shortcut::whole_replay(Trigger::F7));
+        settings.talk_key = Some("F8".parse().unwrap());
+        settings.settle_keys();
+        assert_eq!((settings.record_key, settings.talk_key), (None, None));
+        assert_eq!(settings.shortcuts.len(), 2);
+        settings.talk_key = Some("Left Alt".parse().unwrap());
+        settings.settle_keys();
+        assert!(settings.talk_key.is_some() && !settings.keys_clash());
     }
 }

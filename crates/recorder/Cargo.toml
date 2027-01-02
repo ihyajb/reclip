@@ -16,6 +16,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
 mp4 = "0.14"
 parking_lot = "0.12"
+png = "0.18"
 reclip-core = { path = "../core" }
 reclip-video = { path = "../video" }
 reclip-media = { path = "../media" }

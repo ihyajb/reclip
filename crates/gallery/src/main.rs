@@ -342,6 +342,7 @@ impl Gallery {
         let folder_changed =
             !self.connected || state.settings.folder != self.snapshot.settings.folder;
         let saved = state.saved.is_some() && state.saved != self.snapshot.saved;
+        let shot = state.screenshot.is_some() && state.screenshot != self.snapshot.screenshot;
         if self.connected
             && (state.notice != self.snapshot.notice
                 || state.notice_is_error != self.snapshot.notice_is_error)
@@ -349,7 +350,13 @@ impl Gallery {
         {
             self.show(
                 text.clone(),
-                if saved { state.saved.clone() } else { None },
+                if shot {
+                    state.screenshot.clone()
+                } else if saved {
+                    state.saved.clone()
+                } else {
+                    None
+                },
                 state.notice_is_error,
                 cx,
             );
@@ -797,8 +804,22 @@ impl Gallery {
         self.previews.request(requests, warm, cx);
     }
 
+    /// It may not exist before the first screenshot.
+    fn open_screenshots(&mut self, cx: &mut Context<Self>) {
+        let folder = self.snapshot.settings.screenshot_folder.clone();
+        if folder.is_dir() {
+            self.browse_folder(None, folder, cx);
+        } else {
+            let text = "No screenshots yet. Reclip creates this folder with the first one.";
+            self.show(text, None, false, cx);
+        }
+    }
+
     fn open_folder(&mut self, file: Option<PathBuf>, cx: &mut Context<Self>) {
-        let folder = self.snapshot.settings.folder.clone();
+        self.browse_folder(file, self.snapshot.settings.folder.clone(), cx);
+    }
+
+    fn browse_folder(&mut self, file: Option<PathBuf>, folder: PathBuf, cx: &mut Context<Self>) {
         let task = cx.background_executor().spawn(async move {
             match file {
                 Some(path) => library::reveal(&path),
