@@ -93,7 +93,7 @@ Open [**Settings → Audio**](audio.png). **Windows default** follows your usual
 
 ### Push to talk
 
-To record your mic only while you hold a key, click the button beside **Push to talk** in [**Settings → Keybinds**](keybinds.png), then press and release that key. Any single key works, and so do the middle and side mouse buttons or a controller button. Use the same one as in Discord if you like. The key still reaches the game and every other app.
+To record your mic only while you hold a key, click the button beside **Push to talk** in [**Settings → Keybinds**](keybinds.png), then press and release that key. Any key works except Enter, Backspace, Esc and the Windows key, and so do the middle and side mouse buttons or a controller button. Use the same one as in Discord if you like. The key still reaches the game and every other app.
 
 - **Nothing you say without the key is kept**, in replays and full recordings. Reclip keeps recording for a fifth of a second after you let go, so the last word isn't cut off.
 - The title bar shows **Push to talk** while the mic is ready. Windows still shows its microphone icon, because the mic stays open to react at once.
